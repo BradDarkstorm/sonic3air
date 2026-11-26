@@ -24,6 +24,7 @@ namespace lemon
 {
 	class Module;
 }
+class Mod;
 
 
 class CoopNet : public ConnectionListenerInterface, public SpriteManager::SpriteListener
@@ -98,10 +99,15 @@ public:
 	inline const PlayerInfo& getPlayerInfo(uint8 id) const  { static PlayerInfo EMPTY; return (id < MAX_PLAYERS) ? mPlayers[id] : EMPTY; }
 	uint8 getNumPlayers() const;
 
-	inline void setSignature(std::string_view signature)	{ mSignature = signature; }
+	void setSignature(std::string_view signature);
 	inline void setPlayerName(std::string_view name)		{ mLocalName = name; }
 
 	inline uint8 getConfigMode() const					{ return mConfigMode; }
+
+	// Matching the host's mods: the game tells us every frame whether it's in the main menu (where switching is safe)
+	inline void setModSyncAllowed(bool allowed)			{ mModSyncAllowed = allowed; }
+	inline const std::string& getModSyncText() const	{ return mModSyncText; }
+	inline bool isSwitchingMods() const					{ return mSwitchingMods; }
 
 	void setCaptureTag(uint8 index, uint64 spriteTag);
 	inline const std::vector<CapturedSprite>& getCapturedSprites() const  { return mCapturedLastFrame; }
@@ -133,6 +139,8 @@ private:
 	void relayFromHost(uint8 sender, uint8 target, const std::vector<uint8>& data, bool reliable, Peer* exclude);
 	Peer* findPeerByPlayerID(uint8 id);
 	void loadConfig();
+	void autoStart();
+	void prepareModSync(const std::vector<std::string>& ids, const std::vector<std::string>& names, const std::vector<std::string>& versions);
 
 private:
 	UDPSocket mUDPSocket;
@@ -153,7 +161,17 @@ private:
 	std::deque<Message> mIncoming;
 
 	std::string mSignature;
+	bool mSignatureFromEngine = false;
 	std::string mLocalName = "Player";
+	bool mAutoStartTried = false;
+
+	// Matching the host's mods (client)
+	bool mModSyncPending = false;
+	bool mModSyncAllowed = false;
+	bool mSwitchingMods = false;
+	std::vector<Mod*> mModSyncList;
+	std::string mModSyncText;
+	std::string mModSyncMissing;
 
 	// Sprite capture
 	uint64 mCaptureTags[NUM_CAPTURE_TAGS] = { 0 };

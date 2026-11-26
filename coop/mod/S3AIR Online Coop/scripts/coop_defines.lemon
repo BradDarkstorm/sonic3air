@@ -3,7 +3,7 @@
 //-------------------------------------------------------//
 
 // Players must run exactly the same signature to join each other; bump on any protocol change
-constant string COOP_SIGNATURE = "s3air-online-coop/0.5.0"
+constant string COOP_SIGNATURE = "s3air.online-coop/0.12.0"
 
 // Mod settings (set by the game from mod.json "Settings")
 global u8 Coop.setting.showNames = 1
@@ -11,6 +11,9 @@ global u8 Coop.setting.showOffscreen = 1
 global u8 Coop.setting.opacity = 0
 global u8 Coop.setting.bossPull = 1		// Host's choice counts: move everyone to the boss when someone gets there
 global u8 Coop.setting.bossWait = 0		// Host's choice counts: hold the game at the boss until everyone is there
+global u8 Coop.setting.bossExtraHits = 0	// Host's choice counts: extra boss hits per additional player (0..8)
+global u8 Coop.setting.catchUpDelay = 3	// Host's choice counts: how long others get to reach the next act themselves before being moved (see COOP_CATCH_UP_SECONDS)
+global u8 Coop.setting.teleportMode = 0	// 0 = their spot (their last starpost when in a boss fight / locked camera), 1 = always their last starpost
 
 
 // Engine "Net" states (see CoopNet.h)
@@ -32,12 +35,19 @@ constant u8 MSG_SPRITES		= 0x03		// Unreliable, with each presence: the exact sp
 constant u8 MSG_PALETTE		= 0x04		// Unreliable, a few times per second: the own character's 32 palette colors
 constant u8 MSG_ENEMIES		= 0x10		// Reliable: badniks that got destroyed (one or more level layout entries)
 constant u8 MSG_ENEMIES_REQUEST	= 0x11		// Reliable, to host: "send me the destroyed badniks of this act" (when arriving in an act)
+constant u8 MSG_MONITOR		= 0x12		// Reliable, to all: a monitor got opened by someone who's being ridden (their riders get it too)
+constant u8 MSG_RIDE_ACTION	= 0x13		// Reliable, rider to the one ridden: B pressed (boost / swap to carrying / power ball)
+constant u8 MSG_RINGS		= 0x14		// Reliable, to all: rings collected by someone who's being ridden (their riders get them too)
 constant u8 MSG_BOSS_HIT		= 0x20		// Reliable, to all: someone hit a boss (identified by its key, see coop_bosses)
 constant u8 MSG_BOSS_QUERY		= 0x21		// Reliable, to host: "how many hits does this boss have already?"
 constant u8 MSG_BOSS_BACKLOG	= 0x22		// Reliable, host to one player: answer to MSG_BOSS_QUERY
 constant u8 MSG_BOSS_ARRIVED	= 0x23		// Reliable, to all: someone reached a boss (with position, for pulling everyone there)
-// Reserved for upcoming features:
-//  0x30 = special stage
+constant u8 MSG_TP_REQUEST		= 0x40		// Reliable, to the player we want to teleport to: "send me your level state"
+constant u8 MSG_TP_STATE		= 0x41		// Reliable, answer: position, camera, water, their last starpost, and whether they're somewhere risky
+constant u8 MSG_SPECIAL_ENTER	= 0x30		// Reliable, to all: someone jumped into a giant ring (with the stage they came from)
+constant u8 MSG_SPECIAL_RESULT	= 0x31		// Reliable, to all: someone finished their special stage (won or not, which emerald)
+constant u8 MSG_GIANT_RINGS		= 0x32		// Reliable, to all: which giant rings of the act are used up (bit mask)
+constant u8 MSG_SUPER_RING		= 0x33		// Reliable, to all: someone jumped into a giant ring leading to the Hidden Palace emerald cave
 
 
 // Memory layout inside the engine's shared memory, using the otherwise unused top 64 KB (0x8f0000 .. 0x8fffff)
@@ -59,8 +69,8 @@ constant u32 COOP_PLAYER_SIZE	= 0x200
 //  +0x80  MAX_SPRITES * 0x20 bytes: captured sprites, layout as written by "Net.getCapturedSprites"
 constant u8 MAX_SPRITES = 12
 
-// Palette lines 10..15 (unused by the base game) are used for up to 3 remote players' own colors, filled from line 14+15 downwards
-constant u8  COOP_PALETTE_SLOTS = 3
+// Palette lines 16..29 (renderer palette entries 0x100..0x1df, only used by Blue Spheres) hold up to 7 remote players' own colors, 2 lines each
+constant u8  COOP_PALETTE_SLOTS = 7
 
 // Destroyed badniks of the current act (own and from others), re-applied after restarts
 //  +0x00 u16 count, +0x02 u16 zone & act the list belongs to, entries from +0x10: 8 bytes each (6 bytes level layout entry, 2 bytes unused)
@@ -77,6 +87,9 @@ constant u8  COOP_NUM_SLOTS		= 106
 constant u32 COOP_MEM_BOSSES	= 0x8f3800
 constant u8  COOP_MAX_BOSSES	= 16
 
+// Teleporting: outgoing state message (0x40 bytes)
+constant u32 COOP_MEM_SEND3		= 0x8f4000
+
 // Presence message layout (0x10 bytes):
 //  +0x00  u8   MSG_PRESENCE
 //  +0x01  u8   character (0 Sonic, 1 Tails, 2 Knuckles, modded characters may use more)
@@ -92,7 +105,13 @@ constant u8  COOP_MAX_BOSSES	= 16
 //  +0x0f  u8   more flags, see PRESENCE_FLAG2_*
 //  +0x10  u16  collision layer flags (u16[0xffffb046]), used for teleporting
 //  +0x12  u16  sprite attributes (u16[0xffffb00a]), used for teleporting
-constant u8 PRESENCE_SIZE = 0x14
+//  +0x14  u8   checkpoint number (how far the level's events got, used for teleporting)
+//  +0x15  u8   ride flags, see PRESENCE_RIDE_* (coop_ride.lemon)
+//  +0x16  s8   when rideable: rider's center offset from ours
+//  +0x17  u8   when riding: player ID of the one ridden; when carried: player ID of the Tails carrying us
+//  +0x18  s16  x velocity (used for Tails carrying)
+//  +0x1a  s16  y velocity
+constant u8 PRESENCE_SIZE = 0x1c
 
 constant u8 PRESENCE_FLAG_FLIP_X		= 0x01
 constant u8 PRESENCE_FLAG_FLIP_Y		= 0x02
@@ -104,10 +123,18 @@ constant u8 PRESENCE_FLAG_VISIBLE		= 0x40		// Cleared while blinking after a hit
 constant u8 PRESENCE_FLAG_DEAD			= 0x80		// Died (or spectating after dying)
 
 constant u8 PRESENCE_FLAG2_IN_BOSS		= 0x01		// In a boss fight right now (level.boss_encounter)
+constant u8 PRESENCE_FLAG2_AWAY			= 0x02		// Not in the level right now (special stage, menu, ...), only zone & act are valid
+constant u8 PRESENCE_FLAG2_VISITING		= 0x40		// In a bonus stage or the emerald cave: zone & act are the stage they came from (also has PRESENCE_FLAG2_AWAY)
+constant u8 PRESENCE_FLAG2_SYNCED		= 0x04		// Has joined the host's stage at least once (so their stage is real progress, not an old save)
+constant u8 PRESENCE_FLAG2_IN_SPECIAL	= 0x08		// In a special stage run together with others
+constant u8 PRESENCE_FLAG2_SPECIAL_DONE	= 0x10		// ... and done with it (on the results screen, waiting)
+constant u8 PRESENCE_FLAG2_TAILS_FLYING	= 0x20		// Tails is flying (others can grab on)
+constant u8 PRESENCE_FLAG2_TIMESTOP		= 0x80		// Stopped time as a passenger (Sakuya): it's stopped for the one helping us too (+0x17)
 
 // Host settings, sent with MSG_STAGE in byte 1
 constant u8 HOST_SETTING_BOSS_PULL		= 0x01
 constant u8 HOST_SETTING_BOSS_WAIT		= 0x02
+//  Bits 4..7: extra boss hits per additional player (0..8)
 
 
 function u32 Coop.getPlayerBlock(u8 playerId)

@@ -10,7 +10,14 @@
 #include "oxygen/network/coopnet/CoopNet.h"
 #include "oxygen/application/Configuration.h"
 #include "oxygen/helper/JsonHelper.h"
+#include "oxygen/application/Application.h"
+#if __has_include("oxygen/engine/modding/ModManager.h")
+	#include "oxygen/engine/modding/ModManager.h"			// Newer engine versions
+#else
+	#include "oxygen/application/modding/ModManager.h"		// Stable releases
+#endif
 #include "oxygen/simulation/EmulatorInterface.h"
+#include "oxygen/simulation/Simulation.h"
 #include "oxygen/simulation/RuntimeEnvironment.h"
 
 #include "oxygen_netcore/network/HighLevelPacketBase.h"
@@ -22,7 +29,9 @@
 
 namespace
 {
-	static const constexpr uint16 COOPNET_PROTOCOL_VERSION = 1;
+	static const constexpr uint16 COOPNET_PROTOCOL_VERSION = 2;		// 2: the welcome carries the host's active mods
+
+	static const constexpr char* COOP_MOD_ID = "s3air.online-coop";
 
 	// Client -> host, first packet after connecting
 	struct CoopHelloPacket : public highlevel::PacketBase
@@ -50,11 +59,26 @@ namespace
 		uint8 mPlayerID = 0;
 		std::string mReason;
 
+		// The host's active mods, lowest priority first (as in the mods list from bottom to top)
+		std::vector<std::string> mModIDs;
+		std::vector<std::string> mModNames;
+		std::vector<std::string> mModVersions;
+
 		virtual void serializeContent(VectorBinarySerializer& serializer, uint8 protocolVersion) override
 		{
 			serializer.serialize(mAccepted);
 			serializer.serialize(mPlayerID);
 			serializer.serialize(mReason, 255);
+
+			serializer.serializeArraySize(mModIDs, 256);
+			mModNames.resize(mModIDs.size());
+			mModVersions.resize(mModIDs.size());
+			for (size_t k = 0; k < mModIDs.size(); ++k)
+			{
+				serializer.serialize(mModIDs[k], 128);
+				serializer.serialize(mModNames[k], 128);
+				serializer.serialize(mModVersions[k], 64);
+			}
 		}
 	};
 
@@ -213,6 +237,9 @@ bool CoopNet::join(std::string_view address, uint16 port)
 
 bool CoopNet::startFromConfig()
 {
+	// Already started (by the engine, when the game started)?
+	if (mState == State::HOSTING || mState == State::CONNECTING || mState == State::CONNECTED)
+		return true;
 	loadConfig();
 	switch (mConfigMode)
 	{
@@ -233,6 +260,31 @@ void CoopNet::leave()
 
 void CoopNet::update(float deltaSeconds)
 {
+	// Start right away in the main menu (once the game is fully up), as configured in "coop.json" -- so a joining
+	// player's mods can be matched to the host's before they start playing
+	if (!mAutoStartTried && mModSyncAllowed && ModManager::hasInstance())
+	{
+		mAutoStartTried = true;
+		autoStart();
+	}
+
+	// Switch to the host's mods, once in the main menu (switching reloads all scripts, so not in the middle of a game)
+	if (mModSyncPending && mModSyncAllowed)
+	{
+		mModSyncPending = false;
+		ModManager& modManager = ModManager::instance();
+		if (mModSyncList != modManager.getActiveMods())
+		{
+			RMX_LOG_INFO("CoopNet: Switching to the host's mods");
+			mSwitchingMods = true;		// (The game restarts its main menu background after this, see "isSwitchingMods")
+			modManager.setActiveMods(mModSyncList);
+			mSwitchingMods = false;
+			modManager.saveActiveMods();
+			mModSyncText = "Mods switched to the host's list" + mModSyncMissing;
+		}
+	}
+	mModSyncAllowed = false;	// (Has to be set again every frame)
+
 	if (!mUDPSocket.isValid())
 		return;
 
@@ -398,6 +450,15 @@ bool CoopNet::onReceivedPacket(ReceivedPacketEvaluation& evaluation)
 					answer.mReason = "Session is full";
 			}
 
+			if (answer.mAccepted)
+			{
+				for (const Mod* mod : ModManager::instance().getActiveMods())
+				{
+					answer.mModIDs.push_back(mod->mUniqueID);
+					answer.mModNames.push_back(mod->mDisplayName);
+					answer.mModVersions.push_back(mod->mModVersion);
+				}
+			}
 			peer.sendPacket(answer);
 			if (answer.mAccepted)
 			{
@@ -431,6 +492,7 @@ bool CoopNet::onReceivedPacket(ReceivedPacketEvaluation& evaluation)
 				mLocalPlayerID = packet.mPlayerID;
 				mStatusText = "Connected as player " + std::to_string(mLocalPlayerID + 1);
 				RMX_LOG_INFO("CoopNet: " << mStatusText);
+				prepareModSync(packet.mModIDs, packet.mModNames, packet.mModVersions);
 			}
 			else
 			{
@@ -585,6 +647,91 @@ CoopNet::Peer* CoopNet::findPeerByPlayerID(uint8 id)
 	return nullptr;
 }
 
+void CoopNet::setSignature(std::string_view signature)
+{
+	// The engine sets its own (from the co-op mod's version) when it starts the session by itself
+	if (!mSignatureFromEngine)
+		mSignature = signature;
+}
+
+void CoopNet::autoStart()
+{
+	loadConfig();
+	if (mConfigMode == 0)
+		return;
+
+	// Only with the co-op mod active; its version is what everyone needs to have the same
+	for (const Mod* mod : ModManager::instance().getActiveMods())
+	{
+		if (mod->mUniqueID == COOP_MOD_ID)
+		{
+			mSignature = std::string(COOP_MOD_ID) + "/" + mod->mModVersion;
+			mSignatureFromEngine = true;
+			startFromConfig();
+			return;
+		}
+	}
+}
+
+void CoopNet::prepareModSync(const std::vector<std::string>& ids, const std::vector<std::string>& names, const std::vector<std::string>& versions)
+{
+	ModManager& modManager = ModManager::instance();
+	std::vector<Mod*> wanted;
+	std::string missing;
+	int numMissing = 0;
+	std::string otherVersions;
+	for (size_t k = 0; k < ids.size(); ++k)
+	{
+		Mod* found = nullptr;
+		for (Mod* mod : modManager.getAllMods())
+		{
+			if (!ids[k].empty() && mod->mUniqueID == ids[k])
+			{
+				found = mod;
+				break;
+			}
+		}
+		if (nullptr == found)
+		{
+			for (Mod* mod : modManager.getAllMods())
+			{
+				if (mod->mDisplayName == names[k])
+				{
+					found = mod;
+					break;
+				}
+			}
+		}
+		if (nullptr == found || found->mState == Mod::State::FAILED)
+		{
+			if (numMissing < 4)
+				missing += (numMissing == 0 ? "" : ", ") + names[k];
+			++numMissing;
+			continue;
+		}
+		if (found->mModVersion != versions[k])
+			otherVersions += (otherVersions.empty() ? "" : ", ") + names[k];
+		wanted.push_back(found);
+	}
+	if (numMissing > 4)
+		missing += " +" + std::to_string(numMissing - 4) + " more";
+
+	mModSyncMissing = (numMissing > 0) ? (" - you don't have: " + missing) : "";
+	if (!otherVersions.empty())
+		RMX_LOG_INFO("CoopNet: Mods with a different version than the host's: " << otherVersions);
+
+	if (wanted == modManager.getActiveMods())
+	{
+		mModSyncText = (numMissing > 0) ? ("Mods: as the host's" + mModSyncMissing) : "";
+		mModSyncPending = false;
+		return;
+	}
+	mModSyncList = wanted;
+	mModSyncPending = true;
+	mModSyncText = "Your mods differ from the host's: go back to the main menu to switch" + mModSyncMissing;
+	RMX_LOG_INFO("CoopNet: " << mModSyncText);
+}
+
 void CoopNet::loadConfig()
 {
 	// Look for "coop.json" next to the game first, then in the app data folder (where settings.json is)
@@ -647,6 +794,7 @@ namespace
 
 	lemon::StringRef Net_getPlayerName(uint8 id)				{ return makeScriptString(CoopNet::instance().getPlayerInfo(id).mName); }
 	lemon::StringRef Net_getStatusText()						{ return makeScriptString(CoopNet::instance().getStatusText()); }
+	lemon::StringRef Net_getModSyncText()						{ return makeScriptString(CoopNet::instance().getModSyncText()); }
 	uint8 Net_getConfigMode()									{ return CoopNet::instance().getConfigMode(); }
 
 	void Net_setSignature(lemon::StringRef signature)			{ if (signature.isValid()) CoopNet::instance().setSignature(signature.getString()); }
@@ -741,6 +889,7 @@ void CoopNet::registerScriptBindings(lemon::Module& module)
 	builder.addNativeFunction("Net.isPlayerConnected", lemon::wrap(&Net_isPlayerConnected), defaultFlags).setParameters("playerId");
 	builder.addNativeFunction("Net.getPlayerName", lemon::wrap(&Net_getPlayerName), defaultFlags).setParameters("playerId");
 	builder.addNativeFunction("Net.getStatusText", lemon::wrap(&Net_getStatusText), defaultFlags);
+	builder.addNativeFunction("Net.getModSyncText", lemon::wrap(&Net_getModSyncText), defaultFlags);
 	builder.addNativeFunction("Net.getConfigMode", lemon::wrap(&Net_getConfigMode), defaultFlags);
 
 	// Messaging

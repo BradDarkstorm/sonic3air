@@ -16,6 +16,12 @@ global u16  Coop.kills.lastFramecounter
 global bool Coop.kills.needReapply
 global u16  Coop.kills.requestedFor = 0xffff		// Act we last asked the host about (0xffff = none yet)
 
+// Other objects that a character mod lets players break (Fat Amy smashing spikes, rocks, sand blocks, ...) go the same way.
+// The character mod checks "Coop.smash.ready", and pushes the object's respawn table entry (u16) into "Coop.smash.queue"
+// (shifting the older ones up by 16 bits, so up to 4 per frame); we send those on once per frame.
+global u8   Coop.smash.ready = 1
+global u64  Coop.smash.queue
+
 
 // Called by the game for every destroyed badnik -- we add our part and pass it on
 function void Enemy.addScore(u32 enemyAddress, u32 scoreLookup)
@@ -27,6 +33,18 @@ function void Enemy.addScore(u32 enemyAddress, u32 scoreLookup)
 
 function void Coop.enemiesUpdate()
 {
+	// Smashed objects from a character mod
+	u64 smashed = Coop.smash.queue
+	Coop.smash.queue = 0
+	if (Net.isOnline() && Coop.isInLevel() && global.stage_type == 0)
+	{
+		while (smashed != 0)
+		{
+			Coop.onLocalEntryDestroyed(u16(smashed & 0xffff))
+			smashed >>= 16
+		}
+	}
+
 	if (!Net.isOnline())
 	{
 		u16[COOP_MEM_KILLS] = 0
@@ -120,10 +138,14 @@ function u16 Coop.findLayoutIndex(u32 entry)
 
 function void Coop.onLocalEnemyDestroyed(u32 enemyAddress)
 {
+	Coop.onLocalEntryDestroyed(u16[enemyAddress + 0x48])
+}
+
+function void Coop.onLocalEntryDestroyed(u16 respawnEntry)
+{
 	if (!Net.isOnline() || global.stage_type != 0)
 		return
 
-	u16 respawnEntry = u16[enemyAddress + 0x48]
 	if (respawnEntry < 0xeb00 || respawnEntry >= 0xee00)
 		return		// Not placed by the level layout (e.g. spawned by another object)
 
@@ -169,12 +191,25 @@ function void Coop.onEnemiesMessage(u8 sender, u16 size)
 	if (size < 4 || sender == Net.getLocalPlayerId())
 		return
 
-	// Only relevant if we're in the same act (same layout)
-	if (!Coop.isInLevel() || global.stage_type != 0 || u16[COOP_MEM_RECV + 2] != global.zone_act)
-		return
-
 	u8 count = u8[COOP_MEM_RECV + 1]
 	if (size < 4 + u16(count) * 6)
+		return
+
+	// Not in the level right now (e.g. in a special stage)? Still keep track, if it's about the act we're in
+	//  -> Gets applied when we're back, as the level gets restarted then
+	if (!Coop.isInLevel() || global.stage_type != 0)
+	{
+		if (u16[COOP_MEM_RECV + 2] == u16[COOP_MEM_KILLS + 2])
+		{
+			for (u8 i = 0; i < count; ++i)
+				Coop.addToKillList(COOP_MEM_RECV + 4 + u32(i) * 6)
+			Coop.kills.needReapply = true
+		}
+		return
+	}
+
+	// Only relevant if we're in the same act (same layout)
+	if (u16[COOP_MEM_RECV + 2] != global.zone_act)
 		return
 
 	Coop.checkKillListStage()
@@ -216,6 +251,11 @@ function void Coop.applyDestroyedEntry(u32 entry)
 	u16 respawnEntry = 0xeb00 + index
 	u32 respawnAddress = 0xffff0000 + respawnEntry
 
+	// HCZ Blastoid: defeating it collapses the floor or bridge its subtype points to (level trigger). The game does that
+	// in the Blastoid's own collision check, which a remote kill skips -- and it may not even be loaded here.
+	if (global.zone == 0x01 && u8[entry + 4] == 0x94)
+		u8[0xfffff7e0 + (u8[entry + 5] & 0x0f)] = 0xff
+
 	// If it's currently loaded, destroy it the same way the game does when a player hits it (just without points)
 	if (u8[respawnAddress] & 0x80)
 	{
@@ -226,12 +266,40 @@ function void Coop.applyDestroyedEntry(u32 entry)
 			if (u32[address] == addressof(SmallExplosion.BaseUpdate))
 				break		// Already exploding
 
+			// Skip the explosion's first step (base_state 2 instead of 0): that one frees an animal, which then shows the points
+			// popup using the value the game's "Enemy.addScore" would have stored in the badnik -- which we don't call for
+			// someone else's kill, so it was the badnik's own data there (glitched score graphics, or a script assertion
+			// "very high value of sprites" when it was large enough)
+			Coop.prepareRemoteDestroy(address)
 			u8[address + 0x2a] |= 0x80
 			u32[address] = addressof(SmallExplosion.BaseUpdate)
-			u8[address + 0x05] = 0
+			u8[address + 0x05] = 2
 			break
 		}
 	}
 
 	u8[respawnAddress] |= 0x80
+}
+
+
+// Before an object gets destroyed for someone else's kill or smash
+function void Coop.prepareRemoteDestroy(u32 address)
+{
+	u32 backupA0 = A0
+	u32 backupA1 = A1
+	A0 = address
+
+	// Whoever stands on it falls (e.g. SOZ sand blocks, LRZ Iwamodoki)
+	fn08594e()
+
+	// AIZ spiked log: its spikes are a separate object
+	if (u32[address] == addressof(AIZSpikedLog.Update) && u16[address + 0x3c] != 0)
+	{
+		A1 = 0xffff0000 + u16[address + 0x3c]
+		UnloadObjectA1()
+		u16[address + 0x3c] = 0
+	}
+
+	A0 = backupA0
+	A1 = backupA1
 }

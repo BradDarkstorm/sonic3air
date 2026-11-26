@@ -108,7 +108,18 @@ def main():
 		 '\t\t}\n\n', "before", 'mSpriteListener->onTaggedCustomSprite(data.mKey,'),
 	])
 
-	# 5. Visual Studio project (CMake builds pick up new files automatically)
+	# 5. Matching the host's mods is only done in the main menu: the game tells CoopNet when it's there
+	edit_file(root, os.path.join("Oxygen", "sonic3air", "source", "sonic3air", "Game.cpp"), [
+		('#include "oxygen/simulation/Simulation.h"\n',
+		 '#include "oxygen/network/coopnet/CoopNet.h"\t// CoopNet addition\n', "after", '#include "oxygen/network/coopnet/CoopNet.h"'),
+		('void Game::onActiveModsChanged()\n{\n',
+		 '\t// CoopNet addition: switched to the host\'s mods in the main menu -> restart the menu background with the new scripts (like the Mods menu does)\n'
+		 '\tif (CoopNet::instance().isSwitchingMods() && mMode == Mode::MAIN_MENU_BG)\n\t{\n\t\tresetCurrentMode();\n\t\tApplication::instance().getSimulation().setRunning(false);\n\t}\n', "after", 'CoopNet::instance().isSwitchingMods()'),
+		('void Game::onPostUpdateFrame()\n{\n',
+		 '\tCoopNet::instance().setModSyncAllowed(mMode == Mode::MAIN_MENU_BG);\t// CoopNet addition\n', "after", 'CoopNet::instance().setModSyncAllowed('),
+	])
+
+	# 6. Visual Studio project (CMake builds pick up new files automatically)
 	vs = os.path.join(engine, "build", "_vstudio")
 	edit_file(root, os.path.join(vs, "oxygen.vcxproj"), [
 		('    <ClCompile Include="..\\..\\source\\oxygen\\network\\netplay\\NetplayHost.cpp" />\n',

@@ -4,7 +4,7 @@
 		"Name": "Online Co-op",
 		"DisplayName": "Online Co-op",
 		"UniqueID": "s3air.online-coop",
-		"ModVersion": "0.5.0",
+		"ModVersion": "0.12.0",
 		"Author": "",
 		"Description": "Online co-op for 2-8 players. Requires the Sonic 3 A.I.R. Co-op edition (engine with CoopNet). Set up host/join in coop.json next to the game. Everyone joins the host's stage and sees each other."
 	},
@@ -22,24 +22,45 @@
 			},
 			{
 				"InternalName": "showOffscreen",
-				"DisplayName": "Show Off-screen Players",
+				"DisplayName": "Off-screen Players",
 				"Variable": "Coop.setting.showOffscreen",
-				"DefaultValue": "1",
-				"Options": { "0": "Off", "1": "On" }
+				"DefaultValue": "2",
+				"Options": { "0": "Off", "1": "Character", "2": "Character, 75%", "3": "Character, 50%", "4": "Character, 25%", "5": "Name & Arrow Only" }
+			},
+			{
+				"InternalName": "teleportMode",
+				"DisplayName": "Teleport To",
+				"Variable": "Coop.setting.teleportMode",
+				"DefaultValue": "0",
+				"Options": { "0": "Their Spot", "1": "Their Starpost" }
 			},
 			{
 				"InternalName": "bossPull",
-				"DisplayName": "Move Everyone to the Boss (host decides)",
+				"DisplayName": "Boss: Move Everyone There",
 				"Variable": "Coop.setting.bossPull",
 				"DefaultValue": "1",
 				"Options": { "0": "Off", "1": "On" }
 			},
 			{
 				"InternalName": "bossWait",
-				"DisplayName": "Wait for Everyone at the Boss (host decides)",
+				"DisplayName": "Boss: Wait for Everyone",
 				"Variable": "Coop.setting.bossWait",
 				"DefaultValue": "0",
 				"Options": { "0": "Off", "1": "On" }
+			},
+			{
+				"InternalName": "catchUpDelay",
+				"DisplayName": "Next Act: Others Follow After",
+				"Variable": "Coop.setting.catchUpDelay",
+				"DefaultValue": "3",
+				"Options": { "0": "Right Away", "1": "5 Seconds", "2": "10 Seconds", "3": "20 Seconds", "4": "30 Seconds", "5": "60 Seconds" }
+			},
+			{
+				"InternalName": "bossExtraHits",
+				"DisplayName": "Boss: Extra HP per Player",
+				"Variable": "Coop.setting.bossExtraHits",
+				"DefaultValue": "0",
+				"Options": { "0": "Off", "1": "+1", "2": "+2", "3": "+3", "4": "+4", "5": "+5", "6": "+6", "7": "+7", "8": "+8" }
 			},
 			{
 				"InternalName": "playerOpacity",

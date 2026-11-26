@@ -45,8 +45,14 @@ function void Coop.playersUpdate()
 			u8[block] = 0
 	}
 
-	if (!Coop.isInLevel())
+	if (!Coop.isInLevel() || global.stage_type != 0)
+	{
+		// Not playing a normal level right now (e.g. in a special stage): tell the others we're away, a few times per second
+		++Coop.players.sendCounter
+		if ((Coop.players.sendCounter & 0x07) == 0)
+			Coop.sendAwayPresence()
 		return
+	}
 
 	// Capture the sprites of the own character object, and of Tails' tails if there are any
 	Net.setCaptureTag(0, 0xffffb000)
@@ -94,7 +100,7 @@ function void Coop.sendPresence()
 	u32 msg = COOP_MEM_SEND
 	u8[msg + 0x00] = MSG_PRESENCE
 	u8[msg + 0x01] = char.character
-	u16[msg + 0x02] = global.zone_act.apparent
+	u16[msg + 0x02] = Coop.getHomeStage()		// In a bonus stage: the stage we came from, so others still count us as being there
 	u16[msg + 0x04] = char.position.x.u16
 	u16[msg + 0x06] = char.position.y.u16
 	u16[msg + 0x08] = timeattack.animSpriteEx		// Written by the game's own character rendering each frame
@@ -146,10 +152,34 @@ function void Coop.sendPresence()
 	if (u8[0xffffb005] >= base_state.DIED)
 		flags |= PRESENCE_FLAG_DEAD
 	u8[msg + 0x0c] = flags
-	u8[msg + 0x0f] = (level.boss_encounter != 0) ? PRESENCE_FLAG2_IN_BOSS : 0
+	u8 flags2 = Coop.isInBossFight() ? PRESENCE_FLAG2_IN_BOSS : 0
+	if (Net.isHost() || Coop.stage.followedOnce)
+		flags2 |= PRESENCE_FLAG2_SYNCED
+	if (char.character == CHARACTER_TAILS && char.double_jump_state != 0 && (char.flags & char.flag.IN_AIR) && u8[0xffffb005] == base_state.NORMAL)
+		flags2 |= PRESENCE_FLAG2_TAILS_FLYING
+	if (Coop.passenger && System.getGlobalVariableValueByName("Ride.timeStop") != 0)
+		flags2 |= PRESENCE_FLAG2_TIMESTOP
+	if (Coop.isVisitingStage())
+		flags2 = (flags2 & PRESENCE_FLAG2_SYNCED) | PRESENCE_FLAG2_AWAY | PRESENCE_FLAG2_VISITING		// Not drawn, can't be teleported to, but still in the stage
+	u8[msg + 0x0f] = flags2
 	u16[msg + 0x10] = u16[0xffffb046]		// Collision layer
 	u16[msg + 0x12] = char.sprite_attributes
+	u8[msg + 0x14] = checkpoint.number
+	Coop.writeRidePresence(msg)
+	s16[msg + 0x18] = char.velocity.x
+	s16[msg + 0x1a] = char.velocity.y
 
+	Net.send(NET_TARGET_ALL, msg, PRESENCE_SIZE, false)
+}
+
+
+function void Coop.sendAwayPresence()
+{
+	u32 msg = COOP_MEM_SEND
+	zeroMemory(msg, PRESENCE_SIZE)
+	u8[msg + 0x00] = MSG_PRESENCE
+	u16[msg + 0x02] = Coop.getHomeStage()
+	u8[msg + 0x0f] = PRESENCE_FLAG2_AWAY | Coop.getSpecialFlags()
 	Net.send(NET_TARGET_ALL, msg, PRESENCE_SIZE, false)
 }
 
@@ -169,12 +199,24 @@ function void Coop.sendSprites()
 function void Coop.sendPalette()
 {
 	A0 = 0xffffb000
-	u8 character = min(char.character, CHARACTER_KNUCKLES)
+	// Which pair of character palette lines the own sprites are drawn with: usually the base character's,
+	// but some character mods use a different one (e.g. Sonic's lines for a Knuckles-based character)
+	u8 line = min(char.character, CHARACTER_KNUCKLES)
+	for (u8 i = 0; i < Coop.players.captureCount; ++i)
+	{
+		u16 atex = u16[COOP_MEM_SEND2 + 4 + u32(i) * 0x20 + 0x0c]
+		if (atex >= 0x40 && atex < 0x100)
+		{
+			line = u8((atex - 0x40) / 0x20)
+			break
+		}
+	}
+
 	u32 msg = COOP_MEM_SEND
 	u8[msg + 0] = MSG_PALETTE
-	u8[msg + 1] = character
+	u8[msg + 1] = line
 	u16[msg + 2] = 0
-	copyMemory(msg + 4, 0x802000 + u32(character) * 0x40, 0x40)		// Character palette lines, as currently shown (incl. fading / Super flashing)
+	copyMemory(msg + 4, 0x802000 + u32(line) * 0x40, 0x40)		// Character palette lines, as currently shown (incl. fading / Super flashing)
 	Net.send(NET_TARGET_ALL, msg, 0x44, false)
 }
 
@@ -247,7 +289,14 @@ function void Coop.onPaletteMessage(u8 sender, u16 size)
 }
 
 
-// Returns the palette slot (0..2) for a remote player, or 0xff if they don't get one
+// Palette entry of a remote player's palette slot
+function u16 Coop.getPaletteSlotBase(u8 slot)
+{
+	return 0x100 + u16(slot) * 0x20
+}
+
+
+// Returns the palette slot (0..6) for a remote player, or 0xff if they don't get one
 function u8 Coop.getPaletteSlot(u8 playerId)
 {
 	u8 slot = 0
@@ -263,6 +312,10 @@ function u8 Coop.getPaletteSlot(u8 playerId)
 
 function void Coop.updateRemotePalettes()
 {
+	// Blue Spheres uses palette entries 0x100+ itself
+	if (global.game_mode == 0x34 || global.game_mode == 0x2c || global.game_mode == 0x30 || global.game_mode == 0x48)
+		return
+
 	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
 	{
 		u32 block = Coop.getPlayerBlock(id)
@@ -273,10 +326,15 @@ function void Coop.updateRemotePalettes()
 		if (slot == 0xff)
 			continue
 
-		// Palette lines 14+15, 12+13, 10+11 in the game's extended palette (normal and underwater variant),
-		// filled from the top as the lower ones are more likely to be used by other mods
-		copyMemory(0x802140 - u32(slot) * 0x40, block + 0x40, 0x40)
-		copyMemory(0x802440 - u32(slot) * 0x40, block + 0x40, 0x40)
+		// Written directly into the renderer's palette lines 16+ (normal and underwater variant), which the game itself
+		// only uses in Blue Spheres, so no game RAM palette line and no other mod's colors get touched
+		u16 base = Coop.getPaletteSlotBase(slot)
+		for (u16 i = 0; i < 0x20; ++i)
+		{
+			u16 color = u16[block + 0x40 + i * 2]
+			Renderer.setPaletteColorPacked(base + i, color)
+			Renderer.setSecondaryPaletteColorPacked(base + i, color)
+		}
 	}
 }
 
@@ -291,6 +349,10 @@ function void Coop.drawRemotePlayers()
 	s32 screenWidth = getScreenWidth()
 	s32 screenHeight = getScreenHeight()
 
+	// Our own character, boosted by a rider: flame aura
+	if (Coop.ride.flameBoosted && global.game.paused == 0)
+		Coop.drawFlameAura(s32(u16[0xffffb000 + 0x10]) - s32(camera.foreground.x.u16), s32(u16[0xffffb000 + 0x14]) - s32(camera.foreground.y.u16), (u8[0xffffb000 + 0x2a] & char.flag.FACING_LEFT) != 0)
+
 	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
 	{
 		u32 block = Coop.getPlayerBlock(id)
@@ -298,7 +360,7 @@ function void Coop.drawRemotePlayers()
 			continue
 
 		u32 data = block + 0x10
-		if (u16[data + 0x02] != ownStage)
+		if (u16[data + 0x02] != ownStage || (u8[data + 0x0f] & PRESENCE_FLAG2_AWAY))
 			continue
 
 		u8 flags = u8[data + 0x0c]
@@ -343,13 +405,24 @@ function void Coop.drawRemotePlayers()
 				py -= s32(level.height.bitmask) + 1
 		}
 
+		// Riding on us: drawn right on top of our character
+		if (Coop.getRiderDrawPosition(data))
+		{
+			px = s32(Coop.ride.spotX) - s32(camera.foreground.x.u16)
+			py = s32(Coop.ride.spotY) - s32(camera.foreground.y.u16)
+		}
+
 		bool onScreen = (px > -48 && px < screenWidth + 48 && py > -48 && py < screenHeight + 48)
 		if (onScreen)
 		{
 			if (flags & PRESENCE_FLAG_VISIBLE)
 			{
 				u8 alpha = (Coop.setting.opacity == 1) ? 0xa0 : 0xff
-				Coop.drawRemotePlayer(id, px, py, alpha, 0x100)
+				Coop.drawRemotePlayer(id, px, py, alpha, 0x100, false)
+
+				// Boosting (or boosted by a rider): flame aura
+				if ((u8[data + 0x15] & (PRESENCE_RIDE_FLAME | PRESENCE_RIDE_RIDING)) == PRESENCE_RIDE_FLAME)
+					Coop.drawFlameAura(px, py, (flags & PRESENCE_FLAG_FACING_LEFT) != 0)
 			}
 
 			if (Coop.setting.showNames)
@@ -359,31 +432,102 @@ function void Coop.drawRemotePlayers()
 		}
 		else if (Coop.setting.showOffscreen)
 		{
-			// Small marker at the screen border, pointing towards the player
-			s32 halfx = screenWidth / 2
-			s32 halfy = screenHeight / 2
-			s32 dx = px - halfx
-			s32 dy = py - halfy
-			s32 maxX = halfx * 19/20
-			s32 maxY = halfy * 19/20
-			if (abs(dx) > maxX)
+			Coop.drawOffscreenMarker(id, px, py, screenWidth, screenHeight)
+		}
+	}
+}
+
+
+// Marker at the screen border for a player that's off-screen, depending on the "Off-screen Players" setting:
+//  1..4 = the character itself (100%, 75%, 50%, 25% visible), 5 = only an arrow pointing to them, with their name
+function void Coop.drawOffscreenMarker(u8 id, s32 px, s32 py, s32 screenWidth, s32 screenHeight)
+{
+	bool arrowOnly = (Coop.setting.showOffscreen >= 5)
+	s32 halfx = screenWidth / 2
+	s32 halfy = screenHeight / 2
+	s32 dx = px - halfx
+	s32 dy = py - halfy
+
+	// Direction towards the player (for the arrow)
+	float fx = float(dx)
+	float fy = float(dy)
+	float length = Math.sqrt(fx * fx + fy * fy)
+	if (length < 1.0f)
+		length = 1.0f
+	fx /= length
+	fy /= length
+
+	// Keep it inside the screen
+	s32 maxX = arrowOnly ? (halfx - 8) : (halfx - 20)
+	s32 maxY = arrowOnly ? (halfy - 8) : (halfy - 24)
+	if (abs(dx) > maxX)
+	{
+		dy = dy * maxX / abs(dx)
+		dx = (dx > 0) ? maxX : -maxX
+	}
+	if (abs(dy) > maxY)
+	{
+		dx = dx * maxY / abs(dy)
+		dy = (dy > 0) ? maxY : -maxY
+	}
+	s32 mx = halfx + dx
+	s32 my = halfy + dy
+
+	if (arrowOnly)
+	{
+		Coop.drawArrow(mx, my, fx, fy)
+
+		// Name next to the arrow, a bit towards the screen center
+		s32 nx = clamp(mx - Math.roundToInt(fx * 26.0f), 24, screenWidth - 24)
+		s32 ny = clamp(my - Math.roundToInt(fy * 18.0f) - 3, 4, screenHeight - 10)
+		Renderer.drawText("oxyfont_tiny:gradient:outline(0x000000ff,1,false)", nx, ny, Net.getPlayerName(id), 0xffffffff, 5, 0, 0xa900, false)
+		return
+	}
+
+	u8 alpha = 0xff
+	if (Coop.setting.showOffscreen == 2)
+		alpha = 0xc0
+	else if (Coop.setting.showOffscreen == 3)
+		alpha = 0x80
+	else if (Coop.setting.showOffscreen == 4)
+		alpha = 0x40
+
+	Coop.drawRemotePlayer(id, mx, my, alpha, 0x100, true)
+	if (Coop.setting.showNames)
+		Renderer.drawText("oxyfont_tiny:gradient:outline(0x000000ff,1,false)", mx, my - 28, Net.getPlayerName(id), 0xffffff00 | u32(max(alpha, 0x80)), 5, 0, 0xa900, false)
+}
+
+
+// Filled triangle with its tip at (tipX, tipY), pointing in direction (fx, fy) -- black outline, yellow inside
+function void Coop.drawArrow(s32 tipX, s32 tipY, float fx, float fy)
+{
+	// Perpendicular direction
+	float px = -fy
+	float py = fx
+	for (u8 pass = 0; pass < 2; ++pass)
+	{
+		s32 size = (pass == 0) ? 4 : 2
+		u32 color = (pass == 0) ? 0x000000ff : 0xffe040ff
+		for (s32 k = 0; k <= 10; ++k)
+		{
+			// Row k steps back from the tip, half width grows with it
+			float bx = float(tipX) - fx * float(k)
+			float by = float(tipY) - fy * float(k)
+			s32 halfWidth = k / 2
+			for (s32 j = -halfWidth; j <= halfWidth; ++j)
 			{
-				dy = dy * maxX / abs(dx)
-				dx = (dx > 0) ? maxX : -maxX
+				s32 x = Math.roundToInt(bx + px * float(j)) - size / 2
+				s32 y = Math.roundToInt(by + py * float(j)) - size / 2
+				Renderer.drawRect(x, y, size, size, color, (pass == 0) ? 0xa8f0 : 0xa8f8, false)
 			}
-			if (abs(dy) > maxY)
-			{
-				dx = dx * maxY / abs(dy)
-				dy = (dy > 0) ? maxY : -maxY
-			}
-			Coop.drawRemotePlayer(id, halfx + dx, halfy + dy, 0xc0, 0x80)
 		}
 	}
 }
 
 
 // Draws a remote player at screen position (px, py); scale is 8.8 fixed point (0x100 = normal size)
-function void Coop.drawRemotePlayer(u8 id, s32 px, s32 py, u8 alpha, s32 scale)
+//  -> Off-screen markers are drawn at normal size: scaled-down sprites didn't show up reliably
+function void Coop.drawRemotePlayer(u8 id, s32 px, s32 py, u8 alpha, s32 scale, bool isMarker)
 {
 	u32 block = Coop.getPlayerBlock(id)
 	u32 data = block + 0x10
@@ -392,7 +536,7 @@ function void Coop.drawRemotePlayer(u8 id, s32 px, s32 py, u8 alpha, s32 scale)
 	// Palette: sprites using the sender's character palette lines get redirected to that player's palette slot
 	u8 slot = (u8[block + 5] != 0) ? Coop.getPaletteSlot(id) : 0xff
 	u16 senderPaletteBase = 0x40 + u16(u8[block + 6]) * 0x20
-	u16 slotPaletteBase = (slot != 0xff) ? (0xe0 - u16(slot) * 0x20) : 0
+	u16 slotPaletteBase = (slot != 0xff) ? Coop.getPaletteSlotBase(slot) : 0
 
 	// Replay the exact sprites the sender drew, if we have them
 	u8 count = u8[block + 4]
@@ -440,24 +584,13 @@ function void Coop.drawRemotePlayer(u8 id, s32 px, s32 py, u8 alpha, s32 scale)
 
 		u32 tint = u32[sprite + 0x1c]
 		tint = (tint & 0xffffff00) | ((tint & 0xff) * u32(alpha) / 0xff)
-		u16 renderQueue = (scale == 0x100) ? (u16[sprite + 0x10] - 1 - u16(id)) : (0xa800 + i)
+		u16 renderQueue = u16[sprite + 0x10] - 1 - u16(id)		// Same for markers: exactly the drawing that works on screen
 
-		if (scale == 0x100)
-		{
-			// Normal size: exact replay incl. rotation, scaling and flipping
-			Renderer.drawSpriteTransformed(key, px + dx, py + dy, atex, u8[sprite + 0x0e], renderQueue, tint, m11, m12, m21, m22)
-		}
-		else
-		{
-			// Off-screen marker: same drawing path as the game's own off-screen Tails marker (no rotation, just flipping),
-			// always in front of the level
-			u8 markerFlags = SPRITE_FLAG_PRIO
-			if (s16[sprite + 0x12] < 0)
-				markerFlags |= SPRITE_FLAG_FLIP_X
-			if (s16[sprite + 0x18] < 0)
-				markerFlags |= SPRITE_FLAG_FLIP_Y
-			Renderer.drawCustomSprite(key, px + dx, py + dy, u8(atex), markerFlags, renderQueue, 0, tint, scale * 0x100)
-		}
+		// Exact replay incl. rotation, scaling and flipping; off-screen markers are the same, always in front of the level
+		u8 spriteFlags = u8[sprite + 0x0e]
+		if (isMarker)
+			spriteFlags |= SPRITE_FLAG_PRIO
+		Renderer.drawSpriteTransformed(key, px + dx, py + dy, atex, spriteFlags, renderQueue, tint, m11, m12, m21, m22)
 		++drawn
 	}
 
@@ -469,8 +602,8 @@ function void Coop.drawRemotePlayer(u8 id, s32 px, s32 py, u8 alpha, s32 scale)
 	{
 		// Nothing usable received (or none of the sprites exist here): draw the original character instead
 		u16 atex = (slot != 0xff && u8[block + 6] == min(character, CHARACTER_KNUCKLES)) ? slotPaletteBase : (0x40 + u16(min(character, CHARACTER_KNUCKLES)) * 0x20)
-		u16 renderQueue = (scale == 0x100) ? (0x9f00 - u16(id) * 2) : 0xa800
-		Coop.drawOriginalCharacter(data, px, py, alpha, scale * 0x100, renderQueue, atex)
+		u16 renderQueue = 0x9f00 - u16(id) * 2
+		Coop.drawOriginalCharacter(data, px, py, alpha, scale * 0x100, renderQueue, atex, isMarker)
 	}
 }
 
@@ -514,7 +647,7 @@ function u64 Coop.setupOriginalCharacterSprite(u8 character, u8 animationSprite,
 
 
 // Fallback: draws a remote character with its original sprites from the ROM, based on its presence data
-function void Coop.drawOriginalCharacter(u32 data, s32 px, s32 py, u8 alpha, s32 scale, u16 renderQueue, u16 atex)
+function void Coop.drawOriginalCharacter(u32 data, s32 px, s32 py, u8 alpha, s32 scale, u16 renderQueue, u16 atex, bool inFront)
 {
 	u8 character = min(u8[data + 0x01], CHARACTER_KNUCKLES)
 	u16 animationSpriteEx = u16[data + 0x08]
@@ -553,7 +686,7 @@ function void Coop.drawOriginalCharacter(u32 data, s32 px, s32 py, u8 alpha, s32
 		}
 	}
 
-	if ((flags & PRESENCE_FLAG_PRIORITY) || scale != 0x10000)		// Off-screen markers always go in front of the level
+	if ((flags & PRESENCE_FLAG_PRIORITY) || inFront)		// Off-screen markers always go in front of the level
 		spriteFlags |= SPRITE_FLAG_PRIO
 
 	// Original sprites only, built straight from the ROM, so the viewer's own character mods don't apply
@@ -589,7 +722,7 @@ function void Coop.drawOriginalCharacter(u32 data, s32 px, s32 py, u8 alpha, s32
 				tailsAngle += 0x80
 			}
 		}
-		if ((flags & PRESENCE_FLAG_PRIORITY) || scale != 0x10000)
+		if ((flags & PRESENCE_FLAG_PRIORITY) || inFront)
 			tailsFlags |= SPRITE_FLAG_PRIO
 
 		u64 tailsKey = Renderer.setupCustomCharacterSprite(0x336620, 0x344d74, 0x344bb8, tailsSprite, 0x00)

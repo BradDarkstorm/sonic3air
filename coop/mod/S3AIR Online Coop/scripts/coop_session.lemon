@@ -29,7 +29,14 @@ function void Coop.sessionUpdate()
 		Coop.statusTimer = 600
 	}
 
-	// Show status for a while whenever something changes
+	// Show status for a while whenever something changes (also a note about matching the host's mods)
+	string modSync = Net.getModSyncText()
+	u64 modSyncKey = modSync
+	if (modSyncKey != Coop.lastModSync)
+	{
+		Coop.lastModSync = modSyncKey
+		Coop.statusTimer = 900
+	}
 	u8 state = Net.getState()
 	u8 numPlayers = Net.getNumPlayers()
 	if (state != Coop.lastState || numPlayers != Coop.lastNumPlayers)
@@ -45,7 +52,12 @@ function void Coop.sessionUpdate()
 	Coop.playersUpdate()
 	Coop.enemiesUpdate()
 	Coop.teleportUpdate()
+	Coop.bonusShieldUpdate()
 	Coop.bossesUpdate()
+	Coop.specialUpdate()
+	Coop.giantRingsUpdate()
+	Coop.carryUpdate()
+	Coop.rideUpdate()
 
 	Coop.drawStatus()
 }
@@ -87,6 +99,18 @@ function void Coop.processMessages()
 		{
 			Coop.onEnemiesRequestMessage(sender, size)
 		}
+		else if (msgType == MSG_MONITOR)
+		{
+			Coop.onMonitorMessage(sender, size)
+		}
+		else if (msgType == MSG_RIDE_ACTION)
+		{
+			Coop.onRideActionMessage(sender, size)
+		}
+		else if (msgType == MSG_RINGS)
+		{
+			Coop.onRingsMessage(sender, size)
+		}
 		else if (msgType == MSG_BOSS_HIT)
 		{
 			Coop.onBossHitMessage(sender, size)
@@ -103,10 +127,36 @@ function void Coop.processMessages()
 		{
 			Coop.onBossArrivedMessage(sender, size)
 		}
+		else if (msgType == MSG_SPECIAL_ENTER)
+		{
+			Coop.onSpecialEnterMessage(sender, size)
+		}
+		else if (msgType == MSG_SPECIAL_RESULT)
+		{
+			Coop.onSpecialResultMessage(sender, size)
+		}
+		else if (msgType == MSG_GIANT_RINGS)
+		{
+			Coop.onGiantRingsMessage(sender, size)
+		}
+		else if (msgType == MSG_SUPER_RING)
+		{
+			Coop.onSuperRingMessage(sender, size)
+		}
+		else if (msgType == MSG_TP_REQUEST)
+		{
+			Coop.onTeleportRequestMessage(sender, size)
+		}
+		else if (msgType == MSG_TP_STATE)
+		{
+			Coop.onTeleportStateMessage(sender, size)
+		}
 		// Unknown types are ignored, so newer hosts can add features without breaking older message handling
 	}
 }
 
+
+global u64 Coop.lastModSync
 
 function void Coop.drawStatus()
 {
@@ -161,5 +211,10 @@ function void Coop.drawStatus()
 			Renderer.drawText("oxyfont_tiny:gradient:outline(0x000000ff,1,false)", 4 + labelWidth, py, Net.getPlayerName(id), 0xffffffff, 1, 0, 0xf000, false)
 			py += 9
 		}
+
+		// About the mods (the text names mods, so it isn't put through "stringformat")
+		string modSync = Net.getModSyncText()
+		if (modSync != "")
+			Renderer.drawText("oxyfont_tiny:gradient:outline(0x000000ff,1,false)", 4, py + 2, modSync, 0xffe080ff, 1, 0, 0xf000, false)
 	}
 }

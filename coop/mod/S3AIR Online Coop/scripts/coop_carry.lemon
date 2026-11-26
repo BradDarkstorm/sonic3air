@@ -1,0 +1,242 @@
+//-------------------------------------------------------//
+// Online Co-op: Tails carrying other players            //
+//-------------------------------------------------------//
+
+// How it works:
+//  - Each game is in charge of its own character, so the carried player's game does the carrying: it does what the
+//    game does when its own sidekick Tails carries Sonic (see "Tails.CheckCatchSonic", "fn01459e" and
+//    "Tails.UpdateCarrySonic"), just using the other player's Tails (position, speed, facing) from the network.
+//  - Grab: a flying Tails picks you up when you're just below them, in the air or standing (like a player-controlled
+//    sidekick Tails). Hold down to not get picked up. Jump to let go. Getting hurt or Tails landing drops you.
+//  - Tails' position is predicted forward a little using their speed, to make up for the network delay.
+
+global u8 Coop.carry.by = 0xff		// Player ID of the Tails carrying us, or 0xff
+global u8 Coop.carry.timeout		// Frames until we can be grabbed again
+
+
+function void Coop.carryUpdate()
+{
+	A1 = 0xffffb000
+	bool canCarry = Net.isOnline() && Coop.isInLevel() && global.stage_type == 0 && global.game.paused == 0 && competition_mode.active == 0
+	if (!canCarry)
+	{
+		if (Coop.carry.by != 0xff && global.game.paused == 0)
+			Coop.releaseCarry(60)
+		return
+	}
+
+	if (Coop.carry.by == 0xff && Coop.ride.swapFrom != 0xff)
+	{
+		// A rider just took off as Tails to carry us: hang on to them as soon as they're flying
+		if (Coop.isFlyingTails(Coop.ride.swapFrom) && u8[A1 + 0x05] == base_state.NORMAL)
+		{
+			Coop.startCarry(Coop.ride.swapFrom)
+			Coop.ride.swapFrom = 0xff
+			return
+		}
+		if (Coop.ride.swapTimer == 0)
+			Coop.ride.swapFrom = 0xff
+		else
+			--Coop.ride.swapTimer
+	}
+
+	if (Coop.carry.by == 0xff)
+		Coop.checkCatch()
+	else
+		Coop.updateCarried()
+}
+
+
+// Is this player a flying Tails in our stage right now?
+function bool Coop.isFlyingTails(u8 id)
+{
+	if (!Coop.canTeleportTo(id))
+		return false
+	u32 block = Coop.getPlayerBlock(id)
+	u32 data = block + 0x10
+	return (u8[data + 0x01] == CHARACTER_TAILS && (u8[data + 0x0f] & PRESENCE_FLAG2_TAILS_FLYING) && u16[block + 2] <= 8)
+}
+
+// Their position, predicted forward by the frames since the last update
+function u16 Coop.getTailsX(u8 id)
+{
+	u32 block = Coop.getPlayerBlock(id)
+	return u16[block + 0x10 + 0x04] + u16(s32(s16[block + 0x10 + 0x18]) * s32(u16[block + 2]) / 0x100)
+}
+
+function u16 Coop.getTailsY(u8 id)
+{
+	u32 block = Coop.getPlayerBlock(id)
+	return u16[block + 0x10 + 0x06] + u16(s32(s16[block + 0x10 + 0x1a]) * s32(u16[block + 2]) / 0x100)
+}
+
+
+// Same as "Tails.CheckCatchSonic", for every remote Tails
+function void Coop.checkCatch()
+{
+	if (Coop.carry.timeout != 0)
+	{
+		--Coop.carry.timeout
+		return
+	}
+
+	// No grabbing while pressing down
+	//  -> Standing on the ground is fine: the game only blocks that for an AI-controlled Tails, and remote Tails are always player-controlled
+	if (control.pad1.state & CONTROL_DOWN)
+		return
+	if (u8[A1 + 0x05] >= base_state.HURT || u8[A1 + 0x2e] != 0 || u8[A1 + 0x3d] != 0 || debug_mode.state != 0)
+		return
+
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		if (!Coop.isFlyingTails(id))
+			continue
+
+		u16 dx = objA1.position.x.u16 - Coop.getTailsX(id) + 0x10
+		u16 dy = objA1.position.y.u16 - Coop.getTailsY(id) + 0x08 - 0x28
+		if (dx < 0x20 && dy < 0x10)
+		{
+			Coop.startCarry(id)
+			playSound(SFX_GRAB)
+			return
+		}
+	}
+}
+
+
+// Same as "fn01459e": hang on to Tails
+function void Coop.startCarry(u8 id)
+{
+	u32 data = Coop.getPlayerBlock(id) + 0x10
+	Coop.carry.by = id
+
+	objA1.velocity.x = s16[data + 0x18]
+	objA1.velocity.y = s16[data + 0x1a]
+	objA1.groundspeed = 0
+	u16[A1 + 0x26] = 0
+	objA1.position.x.u16 = Coop.getTailsX(id)
+	objA1.position.y.u16 = Coop.getTailsY(id) + 0x1c
+	objA1.state = char.state.SONIC_HANGON
+	u8[A1 + 0x21] = 0
+	u8[A1 + 0x24] = 0
+	u8[A1 + 0x23] = 0
+
+	// Sonic and Knuckles (and characters based on them) use the game's hanging animation, Tails keeps his own animation update
+	u8 character = u8[A1 + 0x38]
+	u8[A1 + 0x2e] = (character == CHARACTER_SONIC || character == CHARACTER_KNUCKLES) ? (control_flag.DISABLE_ANIMATION | control_flag.DISABLE_UPDATE) : control_flag.DISABLE_UPDATE
+	objA1.flags2a &= ~(char.flag.FACING_LEFT | char.flag.CONTROL_LOCK)
+	objA1.flags2a |= char.flag.IN_AIR
+	u8[A1 + 0x3d] = 0
+	Coop.matchTailsFacing(data)
+}
+
+
+function void Coop.matchTailsFacing(u32 data)
+{
+	objA1.render_flags &= ~(render_flag.FLIP_X | render_flag.FLIP_Y)
+	objA1.flags2a &= ~char.flag.FACING_LEFT
+	if (u8[data + 0x0c] & PRESENCE_FLAG_FACING_LEFT)
+	{
+		objA1.render_flags |= render_flag.FLIP_X
+		objA1.flags2a |= char.flag.FACING_LEFT
+	}
+}
+
+
+// Same as the carrying part of "Tails.UpdateCarrySonic"
+function void Coop.updateCarried()
+{
+	u8 id = Coop.carry.by
+
+	if (u8[A1 + 0x05] >= base_state.HURT)
+	{
+		// Got hurt: fall off
+		if (u8[A1 + 0x05] == base_state.HURT)
+		{
+			objA1.velocity.y = -0x100
+		}
+		u8[A1 + 0x40] = 0
+		Coop.releaseCarry(60)
+		return
+	}
+
+	if (!Coop.isFlyingTails(id) || (objA1.flags2a & char.flag.IN_AIR) == 0)
+	{
+		// Tails landed, stopped flying, or left
+		Coop.releaseCarry(60)
+		return
+	}
+
+	if (control.pad1.pressed & Coop.getDismountButtons())
+	{
+		// Jumping off
+		u8[A1 + 0x2e] = 0
+		Coop.carry.by = 0xff
+		Coop.carry.timeout = 18
+		if (control.pad1.state & (CONTROL_LEFT | CONTROL_RIGHT | CONTROL_UP | CONTROL_DOWN))
+		{
+			Coop.carry.timeout = 60
+			if (control.pad1.state & CONTROL_LEFT)
+				objA1.velocity.x = -0x200
+			if (control.pad1.state & CONTROL_RIGHT)
+				objA1.velocity.x = 0x200
+		}
+
+		objA1.velocity.y = -0x380
+		objA1.hitbox_extends.x = char.hitbox.x.ROLLING
+		objA1.hitbox_extends.y = char.hitbox.y.ROLLING
+		objA1.state = char.state.ROLLING
+		objA1.flags2a |= (char.flag.IN_AIR | char.flag.ROLLING)
+		objA1.flags2a &= ~char.flag.CONTROL_LOCK
+		u8[A1 + 0x40] = 0x01
+		playSound(SFX_JUMP)
+		return
+	}
+
+	// Hang on: follow Tails
+	u32 data = Coop.getPlayerBlock(id) + 0x10
+	objA1.position.x.u16 = Coop.getTailsX(id)
+	objA1.position.y.u16 = Coop.getTailsY(id) + 0x1c
+	Coop.matchTailsFacing(data)
+
+	// Hanging animation, same as the game's -- for Sonic, and for Knuckles as in the game's Knuckles & Tails mode
+	// (same frames for both; characters based on them use their own sprites for those frames)
+	if (u8[A1 + 0x38] == CHARACTER_SONIC || u8[A1 + 0x38] == CHARACTER_KNUCKLES)
+	{
+		--u8[A1 + 0x24]
+		if (s8[A1 + 0x24] < 0)
+		{
+			u8[A1 + 0x24] = 0x0b
+			u8 frame = u8[0x014522 + u8[A1 + 0x23]]
+			if (frame == 0xff)
+			{
+				u8[A1 + 0x23] = 0
+				frame = u8[0x014522]
+			}
+			else
+			{
+				++u8[A1 + 0x23]
+			}
+			objA1.animation.sprite = frame
+		}
+	}
+
+	objA1.velocity.x = s16[data + 0x18]
+	objA1.velocity.y = s16[data + 0x1a]
+
+	// Still collect rings, hit enemies etc.
+	u32 backupA0 = A0
+	A0 = 0xffffb000
+	Character.CheckCollision()
+	A0 = backupA0
+}
+
+
+function void Coop.releaseCarry(u8 timeout)
+{
+	A1 = 0xffffb000
+	u8[A1 + 0x2e] = 0
+	objA1.flags2a |= char.flag.IN_AIR
+	Coop.carry.by = 0xff
+	Coop.carry.timeout = timeout
+}

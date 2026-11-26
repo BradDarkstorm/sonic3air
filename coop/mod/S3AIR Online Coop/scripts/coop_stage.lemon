@@ -1,6 +1,16 @@
 //-------------------------------------------------------//
-// Online Co-op: everyone follows the host's stage       //
+// Online Co-op: everyone plays the same stage           //
 //-------------------------------------------------------//
+
+// Rules:
+//  - Joining puts you into the host's stage.
+//  - After that, progress only goes forward: whoever finishes an act first moves everyone on to the next one
+//    (the host follows them, everyone else follows the host). Nobody gets pulled back to an earlier act.
+//  - Moving others on isn't instant: they get some time (host's setting) to reach the next act by themselves,
+//    with a countdown on screen. If they make it in time, nothing happens.
+//  - The Hidden Palace emerald cave (giant rings with all Chaos Emeralds) is only a visit, not progress.
+
+constant u16 COOP_STAGE_CAVE = 0x1701		// Hidden Palace emerald cave, entered through a giant ring
 
 // Host side
 global u16 Coop.stage.lastSentStage
@@ -12,6 +22,13 @@ global bool Coop.stage.hostStageKnown
 global u16 Coop.stage.lastFollowedStage	// Last host stage we already reacted to
 global bool Coop.stage.followedOnce
 global u8   Coop.stage.hostSettings
+global u8   Coop.stage.hostCatchUpDelay = 3
+global bool Coop.stage.hostAllEmeralds		// Host has all 7 Chaos or all 7 Super Emeralds: everyone goes to Doomsday
+
+// Both: someone is ahead, we follow when the countdown is over
+global u16 Coop.stage.pendingTarget
+global u16 Coop.stage.pendingTimer
+global bool Coop.stage.pendingActive
 
 
 function void Coop.stageUpdate()
@@ -31,14 +48,25 @@ function void Coop.stageUpdate()
 		Coop.stage.hostStageKnown = false
 		Coop.stage.followedOnce = false
 		Coop.stage.sendTimer = 0
+		Coop.stage.pendingActive = false
 	}
+
+	Coop.drawStageCountdown()
 }
 
 
 function void Coop.stageHostUpdate()
 {
-	// Only in normal level gameplay; special / bonus stages are handled separately later
-	if (!Coop.isInLevel() || global.stage_type != 0)
+	// Only in normal level gameplay; special / bonus stages and the emerald cave are handled separately
+	if (!Coop.isInLevel() || global.stage_type != 0 || global.zone_act == COOP_STAGE_CAVE)
+	{
+		Coop.stage.pendingActive = false
+		return
+	}
+
+	// Someone else finished the act first? Then we (and with us everyone) move on to where they are
+	Coop.hostFollowForward()
+	if (level.restart != 0)
 		return
 
 	u16 stage = global.zone_act.apparent
@@ -54,7 +82,9 @@ function void Coop.stageHostUpdate()
 		u8[COOP_MEM_SEND + 0] = MSG_STAGE
 		u8[COOP_MEM_SEND + 1] = Coop.getOwnHostSettings()
 		u16[COOP_MEM_SEND + 2] = stage
-		Net.send(NET_TARGET_ALL, COOP_MEM_SEND, 4, true)
+		u8[COOP_MEM_SEND + 4] = Coop.setting.catchUpDelay
+		u8[COOP_MEM_SEND + 5] = Coop.hasAllEmeralds() ? 0x01 : 0x00
+		Net.send(NET_TARGET_ALL, COOP_MEM_SEND, 6, true)
 	}
 }
 
@@ -68,6 +98,11 @@ function void Coop.onStageMessage(u8 sender, u16 size)
 	Coop.stage.hostStage = u16[COOP_MEM_RECV + 2]
 	Coop.stage.hostStageKnown = true
 	Coop.stage.hostSettings = u8[COOP_MEM_RECV + 1]
+	if (size >= 6)
+	{
+		Coop.stage.hostCatchUpDelay = u8[COOP_MEM_RECV + 4]
+		Coop.stage.hostAllEmeralds = (u8[COOP_MEM_RECV + 5] & 0x01) != 0
+	}
 }
 
 
@@ -78,6 +113,7 @@ function u8 Coop.getOwnHostSettings()
 		settings |= HOST_SETTING_BOSS_PULL
 	if (Coop.setting.bossWait)
 		settings |= HOST_SETTING_BOSS_WAIT
+	settings |= (min(Coop.setting.bossExtraHits, 8) << 4)
 	return settings
 }
 
@@ -88,14 +124,78 @@ function u8 Coop.getHostSettings()
 }
 
 
+// Frames others get to reach the next act by themselves (host's setting)
+function u16 Coop.getCatchUpFrames()
+{
+	u8 option = Net.isHost() ? Coop.setting.catchUpDelay : Coop.stage.hostCatchUpDelay
+	if (option == 0)
+		return 0
+	if (option == 1)
+		return 5 * 60
+	if (option == 2)
+		return 10 * 60
+	if (option == 4)
+		return 30 * 60
+	if (option >= 5)
+		return 60 * 60
+	return 20 * 60
+}
+
+
+// Someone's ahead at "target": returns true once we should go there (after the countdown)
+function bool Coop.updatePendingMove(u16 target)
+{
+	if (!Coop.stage.pendingActive || Coop.stage.pendingTarget != target)
+	{
+		Coop.stage.pendingActive = true
+		Coop.stage.pendingTarget = target
+		Coop.stage.pendingTimer = Coop.getCatchUpFrames()
+	}
+
+	// Countdown only runs while actually playing (not paused, not waiting at a boss)
+	//  -> Also not while our own signpost / results are going (we beat the boss too, and get our act clear first)
+	if (level.wait_for_results != 0)
+	{
+		if (Coop.stage.pendingTimer < 5 * 60)
+			Coop.stage.pendingTimer = 5 * 60
+		return false
+	}
+	if (Coop.stage.pendingTimer > 0)
+	{
+		if (global.game.paused == 0)
+			--Coop.stage.pendingTimer
+		return false
+	}
+
+	Coop.stage.pendingActive = false
+	return true
+}
+
+
+function void Coop.drawStageCountdown()
+{
+	if (!Coop.stage.pendingActive || Coop.stage.pendingTimer == 0 || !Coop.isInLevel())
+		return
+
+	s32 px = getScreenWidth() / 2
+	u16 seconds = (Coop.stage.pendingTimer + 59) / 60
+	Renderer.drawRect(px - 120, 4, 240, 28, 0x000000a0, 0xfe00, false)
+	Renderer.drawText(COOP_TP_FONT, px, 13, stringformat("OTHERS MOVED ON - FOLLOWING IN %d", seconds), 0xffff60ff, 5, 0, 0xfe10, false)
+	Renderer.drawText("oxyfont_tiny:gradient:outline(0x000000ff,1,false)", px, 25, "PRESS START TO GO NOW", 0xffffffff, 5, 0, 0xfe10, false)
+}
+
+
 function void Coop.stageClientUpdate()
 {
 	if (!Coop.stage.hostStageKnown)
 		return
 
 	// Can only switch stage while playing a normal level (the player needs to start a game first)
-	if (!Coop.isInLevel() || global.stage_type != 0)
+	if (!Coop.isInLevel() || global.stage_type != 0 || global.zone_act == COOP_STAGE_CAVE)
+	{
+		Coop.stage.pendingActive = false
 		return
+	}
 
 	u16 ownStage = global.zone_act.apparent
 	u16 hostStage = Coop.stage.hostStage
@@ -103,23 +203,28 @@ function void Coop.stageClientUpdate()
 	{
 		Coop.stage.lastFollowedStage = hostStage
 		Coop.stage.followedOnce = true
+		Coop.stage.pendingActive = false
 		return
 	}
 
 	// Rules:
-	//  - Different zone: always go to the host (you can't run ahead into the next zone)
-	//  - Same zone, different act: only follow when the host has moved on since we last followed,
-	//    so finishing act 1 before the host doesn't pull you back from act 2
-	bool differentZone = ((ownStage >> 8) != (hostStage >> 8))
-	bool hostMoved = (!Coop.stage.followedOnce || hostStage != Coop.stage.lastFollowedStage)
-	if (!differentZone && !hostMoved)
-		return
-	if (!differentZone && (ownStage & 0xff) > (hostStage & 0xff))
+	//  - First time (just joined): go to the host's stage, wherever that is
+	//  - After that: only ever move forward, after a countdown. If we're ahead (e.g. we finished the act first), the host follows us instead
+	if (Coop.stage.followedOnce)
 	{
-		// We're ahead in the same zone, the host will catch up
-		Coop.stage.lastFollowedStage = hostStage
-		Coop.stage.followedOnce = true
-		return
+		// In a bonus stage or somewhere else that isn't progress: let the game bring us back by itself
+		if (Coop.getStageRank(ownStage) == 0)
+		{
+			Coop.stage.pendingActive = false
+			return
+		}
+		if (Coop.getStageRank(ownStage) >= Coop.getStageRank(hostStage))
+		{
+			Coop.stage.pendingActive = false
+			return
+		}
+		if (!Coop.updatePendingMove(hostStage))
+			return
 	}
 
 	Coop.stage.lastFollowedStage = hostStage
@@ -128,10 +233,143 @@ function void Coop.stageClientUpdate()
 }
 
 
+// Host: if a player got further than us (finished the act first), everyone moves on with them
+function void Coop.hostFollowForward()
+{
+	if (!Coop.isInLevel() || global.stage_type != 0 || level.restart != 0)
+		return
+
+	u16 ownStage = global.zone_act.apparent
+	u16 bestStage = ownStage
+	for (u8 id = 1; id < COOP_MAX_PLAYERS; ++id)
+	{
+		u32 block = Coop.getPlayerBlock(id)
+		if (!Net.isPlayerConnected(id) || u8[block] == 0 || u16[block + 2] > 60)
+			continue
+		u32 data = block + 0x10
+		if (u8[data + 0x0f] & PRESENCE_FLAG2_AWAY)
+			continue		// E.g. in a special stage, the stage number isn't about their progress then
+		if ((u8[data + 0x0f] & PRESENCE_FLAG2_SYNCED) == 0)
+			continue		// Just joined, still on their own save's stage
+		u16 stage = u16[data + 0x02]
+		if (Coop.getStageRank(stage) > Coop.getStageRank(bestStage))
+			bestStage = stage
+	}
+
+	if (bestStage == ownStage)
+	{
+		Coop.stage.pendingActive = false
+		return
+	}
+	if (Coop.updatePendingMove(bestStage))
+		Coop.warpToStage(bestStage)
+}
+
+
+// Position of a stage in the game's order (zone IDs aren't in play order, e.g. Flying Battery comes after Mushroom Hill).
+// Stages that aren't progress (the emerald cave, bonus stages, unknown ones) get 0, so nobody follows anyone there.
+function u16 Coop.getStageRank(u16 zoneAndAct)
+{
+	if (zoneAndAct == COOP_STAGE_CAVE)
+		return 0
+
+	u8 zone = zoneAndAct >> 8
+	u8 act = zoneAndAct & 0xff
+	u16 position = 0
+	if (zone == 0x00)		// Angel Island
+		position = 1
+	else if (zone == 0x01)		// Hydrocity
+		position = 2
+	else if (zone == 0x02)		// Marble Garden
+		position = 3
+	else if (zone == 0x03)		// Carnival Night
+		position = 4
+	else if (zone == 0x05)		// Ice Cap
+		position = 5
+	else if (zone == 0x06)		// Launch Base
+		position = 6
+	else if (zone == 0x07)		// Mushroom Hill
+		position = 7
+	else if (zone == 0x04)		// Flying Battery
+		position = 8
+	else if (zone == 0x08)		// Sandopolis
+		position = 9
+	else if (zone == 0x09)		// Lava Reef
+		position = 10
+	else if (zone == 0x16)		// Lava Reef boss (act 0), Hidden Palace (act 1)
+		position = 11
+	else if (zone == 0x0a)		// Sky Sanctuary
+		position = 12
+	else if (zone == 0x0b)		// Death Egg
+		position = 13
+	else if (zone == 0x17)		// Death Egg boss (act 0; act 1 is the emerald cave, see above)
+		position = 14
+	else if (zone == 0x0c)		// Doomsday
+		position = 15
+	else
+		return 0
+	return position * 4 + act
+}
+
+
 function void Coop.warpToStage(u16 zoneAndAct)
 {
+	// The game clears the used giant rings when finishing a zone ("SaveGameOnLevelFinished"); being moved on skips that,
+	// so the last zone's used rings would hide the new zone's rings with the same numbers
+	if ((zoneAndAct >> 8) != global.zone)
+	{
+		level.giantrings_clear = 0
+		Coop.rings.lastMask = 0
+	}
+
 	// Same as the pause menu's "Restart", just with a different target stage
 	global.zone_act.apparent = zoneAndAct
 	global.zone_act = zoneAndAct
 	restartLevel()
+}
+
+
+//-------------------------------------------------------//
+// Doomsday                                              //
+//-------------------------------------------------------//
+
+function bool Coop.hasAllEmeralds()
+{
+	return global.chaos_emeralds >= 7 || global.super_emeralds >= 7
+}
+
+function bool Coop.isPartyGoingToDoomsday()
+{
+	if (!Net.isOnline())
+		return false
+	return Net.isHost() ? Coop.hasAllEmeralds() : Coop.stage.hostAllEmeralds
+}
+
+// Usually only Sonic with all Chaos Emeralds goes on to Doomsday. Online, the whole party goes there if the host
+// has all Chaos or all Super Emeralds, whatever the characters.
+//  -> Character mods (like the MISC framework) override "DEZFinalBoss3.canPlayerEnterDoomsday", so that's not used here:
+//     instead the two places that decide get overridden
+
+// Robotnik escaping with the Master Emerald after the last Death Egg boss (that's what leads to Doomsday)
+function bool DEZFinalBoss3.shouldEscapeWithMasterEmerald()
+{
+	if (Coop.isPartyGoingToDoomsday())
+		return true
+	return base.DEZFinalBoss3.shouldEscapeWithMasterEmerald()
+}
+
+// Going on after the last Death Egg boss
+//# address-hook(0x0803d6) end(0x080424)
+function void fn0803d6()
+{
+	A1 = 0xffff0000 + u16[A0 + 0x44]
+	if ((u8[A1 + 0x2a] & 0x80) && Coop.isPartyGoingToDoomsday())
+	{
+		sram.block_interrupts.u8 = 0xff
+		SaveGameOnLevelFinished()
+		Object.TriggerUnloading()
+		TriggerNextZone(0x0c00)
+		return
+	}
+	base.fn0803d6()
 }

@@ -8,8 +8,9 @@
 //  - All bosses use the same convention: the remaining hit count is at +0x29 of the boss object. On a hit, the
 //    game copies the collision value +0x28 to +0x25, sets +0x28 to 0 (the boss flashes and can't be hit), and
 //    decreases +0x29; at 0 it sets flag 0x80 in +0x2a, and the boss's own script plays its defeat sequence.
-//  - Each object slot is watched. An object becomes a "boss" when its hit count goes from 0 to something. Its key is
-//    the update address it had at that moment -- the same on every PC, as everyone runs the same boss script.
+//  - Each object slot is watched. An object becomes a "boss" when it has a hit count during a boss fight. Its key is
+//    its sprite mappings plus its starting hit count -- the same on every PC (the update address isn't: some bosses
+//    get their hit count before the fight starts, and then it depends on timing which routine they're in).
 //  - When our own hit count drops while flashing, we hit it: tell everyone. When someone else hit it, we do the
 //    exact same hit on our boss (once it's done flashing), so it reacts, loses health and dies like normal.
 //  - The host counts all hits per boss. Players who get to a boss later ask the host and catch up.
@@ -25,9 +26,15 @@
 
 global bool Coop.boss.wasInBoss
 global bool Coop.boss.spectating
+global bool Coop.boss.wasAway			// Last frame we were in a bonus stage, special stage, the emerald cave or a menu
+global u8   Coop.boss.returnTimer		// Frames after coming back to the level, until we check whether others are at a boss
+global u16  Coop.boss.joinedStage = 0xffff	// Act where we already went to a boss in progress (only once per act: going there restarts the level)
+global u16  Coop.boss.spectateStage
+global bool Coop.boss.encounterlessActive	// A boss that doesn't set "level.boss_encounter" is being fought (see below)
 global bool Coop.boss.waiting
 global u16  Coop.boss.waitTimer
-global u16  Coop.boss.tableStage
+global u8   Coop.boss.nextTableEntry
+global bool Coop.boss.chainDone			// Knuckles' Sky Sanctuary: Mecha Sonic's last defeat is happening (see "Coop.isBossChainStage")
 
 
 function void Coop.bossesUpdate()
@@ -39,13 +46,39 @@ function void Coop.bossesUpdate()
 		return
 	}
 	if (!Coop.isInLevel() || global.stage_type != 0)
+	{
+		Coop.boss.spectating = false
+		Coop.boss.wasAway = true
 		return
+	}
 
+	Coop.winPoseSafety()
+
+	// Back from a bonus stage etc.: if the others are at a boss meanwhile, come along (host's "pull everyone" setting)
+	if (Coop.boss.wasAway)
+	{
+		Coop.boss.wasAway = false
+		Coop.boss.returnTimer = 90
+	}
+	if (Coop.boss.returnTimer > 0 && global.game.paused == 0 && level.restart == 0)
+	{
+		--Coop.boss.returnTimer
+		if (Coop.boss.returnTimer == 0)
+			Coop.joinBossInProgress()
+	}
+
+	// Back alive without the restart (e.g. Marble Garden 2's sky fight brings fallen players back by itself),
+	// or in another act: not spectating any more
+	if (Coop.boss.spectating && (u8[0xffffb005] < base_state.DIED || level.restart != 0 || Coop.boss.spectateStage != global.zone_act))
+		Coop.boss.spectating = false
+
+	if (level.restart != 0 || !Coop.isBossChainStage())
+		Coop.boss.chainDone = false
 	if (global.game.paused == 0)
 		Coop.trackBossSlots()
 
 	// Arriving at a boss
-	bool inBoss = (level.boss_encounter != 0)
+	bool inBoss = Coop.isInBossFight()
 	if (inBoss && !Coop.boss.wasInBoss && u8[0xffffb005] < base_state.DIED)
 		Coop.onArrivedAtBoss()
 	Coop.boss.wasInBoss = inBoss
@@ -70,14 +103,43 @@ function u32 Coop.getSlotAddress(u8 slot)
 }
 
 
+// In a boss fight? Usually the game's "level.boss_encounter" tells, but a few bosses don't set it
+function bool Coop.isInBossFight()
+{
+	return level.boss_encounter != 0 || Coop.boss.encounterlessActive
+}
+
+
+// Bosses that don't set "level.boss_encounter" themselves (e.g. Marble Garden 1, Lava Reef 1, Mecha Sonic, Death Egg),
+// recognized by their script (see "coop_bossdata.lemon", generated from the game's boss scripts)
+function bool Coop.isEncounterlessBoss(u32 updateAddress)
+{
+	u8 fileId = Coop.getBossFileId(updateAddress)
+	return (fileId != 0) && Coop.isEncounterlessBossFile(fileId)
+}
+
+
 function void Coop.trackBossSlots()
 {
+	Coop.boss.encounterlessActive = false
 	for (u8 slot = 0; slot < COOP_NUM_SLOTS; ++slot)
 	{
 		u32 object = Coop.getSlotAddress(slot)
 		u32 track = COOP_MEM_SLOTS + u32(slot) * 0x10
 		u32 updateAddress = u32[object]
 		u8 hits = u8[object + 0x29]
+
+		// Knuckles' Sky Sanctuary: Mecha Sonic's final defeat, the outro follows
+		if (updateAddress >= 0x07bc32 && updateAddress <= 0x07bd2a && Coop.isBossChainStage())
+			Coop.boss.chainDone = true
+
+		// Bosses that don't take hits the usual way (Death Egg 1 and 2) have their own handling
+		u8 specialMode = Coop.getSpecialBossMode(updateAddress)
+		if (specialMode != 0 || u8[track + 7] != 0)
+		{
+			Coop.trackSpecialBoss(slot, object, track, specialMode)
+			continue
+		}
 
 		// Slot got emptied or reused by something else -> forget
 		if (updateAddress == 0 || u32[track] != 0 && u8[track + 4] == 0 && hits == 0)
@@ -90,12 +152,26 @@ function void Coop.trackBossSlots()
 			continue
 		}
 
+		// (Not depending on the collision flags: those are cleared while it flashes after a hit)
+		if (hits != 0 && hits <= 0x20 && Coop.isEncounterlessBoss(updateAddress))
+			Coop.boss.encounterlessActive = true
+
 		if (u32[track] == 0)
 		{
 			// Becomes a boss when its hit count goes from 0 to something, during a boss fight, as an attackable enemy
-			if (hits != 0 && hits <= 0x20 && u8[track + 4] == 0 && level.boss_encounter != 0 && u8[object + 0x28] != 0 && (u8[object + 0x28] & 0xc0) == 0)
+			if (hits != 0 && hits <= 0x20 && u8[track + 4] == 0 && (level.boss_encounter != 0 || Coop.isEncounterlessBoss(updateAddress)) && u8[object + 0x28] != 0 && (u8[object + 0x28] & 0xc0) == 0)
 			{
-				u32[track] = updateAddress
+				u8 baseHits = hits
+				// Host's option: more hits for a bigger crowd (all games do the same here, so health stays in sync)
+				u8 extraPerPlayer = Coop.getHostSettings() >> 4
+				u8 numPlayers = Net.getNumPlayers()
+				if (extraPerPlayer > 0 && numPlayers > 1)
+				{
+					hits = u8(min(u16(hits) + u16(extraPerPlayer) * u16(numPlayers - 1), 0xf0))
+					u8[object + 0x29] = hits
+				}
+
+				u32[track] = Coop.getBossKey(object, baseHits)
 				u8[track + 4] = hits
 				u8[track + 5] = 0
 				u8[track + 6] = 0
@@ -115,7 +191,9 @@ function void Coop.trackBossSlots()
 		u8[track + 4] = hits
 
 		// Hits from others: apply one at a time, whenever the boss can be hit again
-		if (u8[track + 5] > 0 && hits > 0 && u8[object + 0x28] != 0)
+		//  -> Only while it's open to attacks, like for a player (not while it's only harmful): e.g. Lava Reef 1's hand
+		//     only checks for hits while it's down, so one taken while it attacks would never count (or never finish it)
+		if (u8[track + 5] > 0 && hits > 0 && u8[object + 0x28] != 0 && (u8[object + 0x28] & 0xc0) == 0)
 		{
 			Coop.applyBossHit(object)
 			u8[track + 5] -= 1
@@ -123,6 +201,150 @@ function void Coop.trackBossSlots()
 		}
 		u32[track + 8] = updateAddress
 	}
+}
+
+
+//-------------------------------------------------------//
+// Bosses with their own way of taking hits              //
+//-------------------------------------------------------//
+
+// Slot tracking data: +0x00 key, +0x04 last hit count, +0x05 hits from others still to do, +0x06 backlog asked,
+// +0x07 special mode (see below), +0x08 last update address, +0x0c hits we did ourselves that will show up later
+
+// Death Egg 2 (gravity boss): it's only hit when crushed against a spike, which sets +0x42 and flag 0x40 in +0x2a;
+// its own update then takes one hit off
+constant u8 COOP_BOSSMODE_FLAGHIT = 1
+// Death Egg 1: the hit count goes up (from 0 to 8, twice), the eye on its front is what gets hit
+constant u8 COOP_BOSSMODE_COUNTUP = 2
+
+function u8 Coop.getSpecialBossMode(u32 updateAddress)
+{
+	if (updateAddress == 0x07f0da)
+		return COOP_BOSSMODE_FLAGHIT
+	// Death Egg 1 boss main object, both phases (its routines come first in the script; the eye and others come after)
+	if (updateAddress >= 0x07ddb4 && updateAddress <= 0x07e23a)
+		return COOP_BOSSMODE_COUNTUP
+	return 0
+}
+
+
+function void Coop.trackSpecialBoss(u8 slot, u32 object, u32 track, u8 mode)
+{
+	u8 hits = u8[object + 0x29]
+	u8 trackedMode = u8[track + 7]
+	if (trackedMode == 0 && u32[track] != 0)
+	{
+		// Was tracked as a usual boss before (slot reused): start fresh
+		zeroMemory(track, 0x10)
+	}
+
+	// Not (or no longer) such a boss: forget the slot -- but the last hit changes the update address at once, so check for it first
+	if (mode == 0 || (trackedMode != 0 && trackedMode != mode))
+	{
+		if (u32[track] != 0)
+		{
+			bool lastHit = (trackedMode == COOP_BOSSMODE_FLAGHIT) ? (hits + 1 == u8[track + 4]) : (hits == u8[track + 4] + 1)
+			if (lastHit && u8[track + 0x0c] == 0)
+				Coop.sendBossHits(u32[track], 1)
+		}
+		zeroMemory(track, 0x10)
+		u32[track + 8] = u32[object]
+		return
+	}
+
+	if (u32[track] == 0)
+	{
+		if (!Coop.isInBossFight())
+			return
+		if (mode == COOP_BOSSMODE_FLAGHIT && hits == 0)
+			return		// Not set up yet
+
+		if (mode == COOP_BOSSMODE_FLAGHIT)
+		{
+			// Host's option: more hits for a bigger crowd (Death Egg 1 always needs 8 per phase, so not there)
+			u8 extraPerPlayer = Coop.getHostSettings() >> 4
+			u8 numPlayers = Net.getNumPlayers()
+			if (extraPerPlayer > 0 && numPlayers > 1)
+			{
+				hits = u8(min(u16(hits) + u16(extraPerPlayer) * u16(numPlayers - 1), 0xf0))
+				u8[object + 0x29] = hits
+			}
+		}
+
+		// Only one such object per boss, so script and mode are enough for the key
+		u32[track] = (u32(Coop.getBossFileId(u32[object])) << 24) | 0x00ff0000 | u32(mode)
+		u8[track + 4] = hits
+		u8[track + 5] = 0
+		u8[track + 6] = 0
+		u8[track + 7] = mode
+		u8[track + 0x0c] = 0
+		Coop.queryBossBacklog(slot)
+		u32[track + 8] = u32[object]
+		return
+	}
+
+	u8 lastHits = u8[track + 4]
+	if (mode == COOP_BOSSMODE_FLAGHIT)
+	{
+		// One hit less, while the hit is being processed
+		if (hits + 1 == lastHits && u8[object + 0x42] != 0)
+		{
+			if (u8[track + 0x0c] > 0)
+				u8[track + 0x0c] -= 1		// That's one of those we triggered for someone else
+			else
+				Coop.sendBossHits(u32[track], 1)
+		}
+		u8[track + 4] = hits
+
+		// Hits from others: do what the spike does, when it can be hit again
+		if (u8[track + 5] > 0 && hits > 0 && (u8[object + 0x2a] & 0x40) == 0 && u8[object + 0x42] == 0 && u8[track + 0x0c] == 0)
+		{
+			u8[object + 0x42] = 0xff
+			u8[object + 0x2a] |= 0x40
+			u8[track + 5] -= 1
+			u8[track + 0x0c] = 1
+		}
+	}
+	else
+	{
+		// One hit more
+		if (hits == lastHits + 1)
+			Coop.sendBossHits(u32[track], 1)
+		u8[track + 4] = hits
+
+		// Hits from others: count up, the boss's own update reacts to that (once it took the previous one, and not between phases)
+		if (u8[track + 5] > 0 && hits < 8 && (u8[object + 0x2a] & 0xc0) == 0 && u8[object + 0x42] == hits)
+		{
+			u8[object + 0x29] = hits + 1
+			u8[track + 4] = hits + 1
+			u8[track + 5] -= 1
+		}
+	}
+	u32[track + 8] = u32[object]
+}
+
+
+// Identifies a boss the same way on every PC: which boss script it is, its starting hit count, and its sprite mappings
+// (only mappings and hit count weren't enough: the two Eggmobiles in Sonic's Sky Sanctuary share both)
+function u32 Coop.getBossKey(u32 object, u8 startHits)
+{
+	u8 fileId = Coop.getBossFileId(u32[object])
+	if (fileId != 0)
+	{
+		u32 low = u32[object + 0x0c] & 0xffff
+		if (fileId == COOP_BOSSFILE_DEZ_FINAL1 && startHits == 3)
+		{
+			// Death Egg robot's fingers: six that look the same -- tell them apart by finger (its subtype) and hand (its parent's)
+			u32 parent = 0xffff0000 + u16[object + 0x46]
+			low = 0xf000 | (u32(u8[object + 0x2c]) << 4) | u32(u8[parent + 0x2c] & 0x0f)
+		}
+		return (u32(fileId) << 24) | (u32(startHits) << 16) | low
+	}
+
+	u32 mappings = u32[object + 0x0c] & 0x00ffffff
+	if (mappings == 0)
+		mappings = u32[object] & 0x00ffffff		// No mappings: fall back to its update address
+	return mappings | (u32(startHits) << 24)
 }
 
 
@@ -179,6 +401,9 @@ function void Coop.queryBossBacklog(u8 slot)
 {
 	u32 track = COOP_MEM_SLOTS + u32(slot) * 0x10
 	u8[track + 6] = 1
+	// No catching up in Knuckles' Sky Sanctuary: a Mecha Sonic beaten right away starts the cutscene too early and gets stuck
+	if (Coop.isBossChainStage())
+		return
 	if (Net.isHost())
 	{
 		Coop.applyBossBacklog(u32[track], Coop.hostGetBossHits(u32[track], global.zone_act))
@@ -230,6 +455,13 @@ function void Coop.applyBossBacklog(u32 key, u8 hitsDone)
 			continue
 
 		u32 object = Coop.getSlotAddress(slot)
+		if (u8[track + 7] == COOP_BOSSMODE_COUNTUP)
+		{
+			// Done one at a time like hits from others, so it goes through its phases properly
+			u8[track + 5] = min(u8[track + 5] + hitsDone, 0xff)
+			continue
+		}
+
 		u8 hits = u8[object + 0x29]
 		if (hits == 0)
 			continue
@@ -248,17 +480,20 @@ function void Coop.applyBossBacklog(u32 key, u8 hitsDone)
 
 
 // Host: hit counts per boss of the current act
+//  -> Kept per act, also after the host moved on, so whoever is still at an earlier boss gets its real health
+//     (the oldest entries get replaced when the table is full)
 function void Coop.hostBossTableUpdate()
 {
-	if (Coop.boss.tableStage != global.zone_act)
-	{
-		zeroMemory(COOP_MEM_BOSSES, u32(COOP_MAX_BOSSES) * 0x10)
-		Coop.boss.tableStage = global.zone_act
-	}
-
-	// Everyone died -> the boss fight starts over for everyone
+	// Everyone died -> this act's boss fight starts over for everyone
 	if (Coop.isEveryoneDead())
-		zeroMemory(COOP_MEM_BOSSES, u32(COOP_MAX_BOSSES) * 0x10)
+	{
+		for (u8 i = 0; i < COOP_MAX_BOSSES; ++i)
+		{
+			u32 entry = COOP_MEM_BOSSES + u32(i) * 0x10
+			if (u16[entry + 4] == global.zone_act)
+				zeroMemory(entry, 0x10)
+		}
+	}
 }
 
 function u8 Coop.hostGetBossHits(u32 key, u16 zoneAct)
@@ -285,6 +520,12 @@ function void Coop.hostAddBossHits(u32 key, u16 zoneAct, u8 count)
 		}
 		if (u32[entry] == 0 && freeEntry == 0)
 			freeEntry = entry
+	}
+	if (freeEntry == 0)
+	{
+		// Table full: replace the oldest entry
+		freeEntry = COOP_MEM_BOSSES + u32(Coop.boss.nextTableEntry) * 0x10
+		Coop.boss.nextTableEntry = (Coop.boss.nextTableEntry + 1) % COOP_MAX_BOSSES
 	}
 	if (freeEntry != 0)
 	{
@@ -332,6 +573,11 @@ function bool Coop.isEveryoneDead()
 //-------------------------------------------------------//
 
 // Called by the game while a dead character waits for the restart -- we hold the countdown while spectating
+//  -> The game calls this through its address, and those calls go to the function that declares the address hook,
+//     so the override has to declare them as well (same as in the original)
+//# address-hook(0x01257c) end(0x01258e)
+//# address-hook(0x0157e0) end(0x0157f2)
+//# address-hook(0x017cba) end(0x017ccc)
 function void Character.UpdateRestartDelay()
 {
 	if (A0 != 0xffffb000 || !Net.isOnline())
@@ -341,14 +587,19 @@ function void Character.UpdateRestartDelay()
 	}
 
 	// Start spectating if we died during a boss fight and a teammate is still fighting
-	if (!Coop.boss.spectating && level.boss_encounter != 0 && Coop.findAliveTeammate() != 0xff)
+	if (!Coop.boss.spectating && Coop.isInBossFight() && Coop.findAliveTeammate() != 0xff)
+	{
 		Coop.boss.spectating = true
+		Coop.boss.spectateStage = global.zone_act
+	}
 
 	if (Coop.boss.spectating)
 	{
 		u8 teammate = Coop.findAliveTeammate()
-		if (level.boss_encounter != 0 && teammate != 0xff)
+		if (Coop.isInBossFight() && teammate != 0xff)
 			return		// Keep watching, don't count down
+		if (Coop.isBossChainStage() && (teammate != 0xff || Coop.boss.chainDone))
+			return		// Same, between the bosses and through the outro as well (also once the others left for it)
 
 		Coop.boss.spectating = false
 		if (teammate != 0xff)
@@ -364,11 +615,21 @@ function void Character.UpdateRestartDelay()
 }
 
 
+// Knuckles' Sky Sanctuary: Mecha Sonic and Super Mecha Sonic are one fight (the same object even), with a cutscene in between
+// that a restarted player can't get through. So whoever dies there watches until the end, and the outro plays for them too
+// (it doesn't need the character). If everyone dies, everyone starts over as usual.
+function bool Coop.isBossChainStage()
+{
+	return global.zone_act == 0x0a01
+}
+
+
 function void Coop.drawSpectatorInfo()
 {
 	s32 px = getScreenWidth() / 2
 	Renderer.drawText(COOP_TP_FONT, px, 40, "SPECTATING", 0xffff60ff, 5, 0, 0xfe10, false)
-	Renderer.drawText("oxyfont_tiny:gradient:outline(0x000000ff,1,false)", px, 52, "YOU'LL BE BACK WHEN THE BOSS IS BEATEN", 0xffffffff, 5, 0, 0xfe10, false)
+	string info = Coop.isBossChainStage() ? "YOU'LL WATCH UNTIL THE LAST BOSS IS BEATEN" : "YOU'LL BE BACK WHEN THE BOSS IS BEATEN"
+	Renderer.drawText("oxyfont_tiny:gradient:outline(0x000000ff,1,false)", px, 52, info, 0xffffffff, 5, 0, 0xfe10, false)
 }
 
 
@@ -387,7 +648,9 @@ function void Coop.onArrivedAtBoss()
 	u16[msg + 6] = char.position.y.u16
 	u16[msg + 8] = u16[0xffffb046]
 	u16[msg + 10] = char.sprite_attributes
-	Net.send(NET_TARGET_ALL, msg, 12, true)
+	u8[msg + 12] = checkpoint.number
+	u8[msg + 13] = 0
+	Net.send(NET_TARGET_ALL, msg, 14, true)
 
 	// Hold the game until everyone is here?
 	if (Coop.getHostSettings() & HOST_SETTING_BOSS_WAIT)
@@ -400,13 +663,13 @@ function void Coop.onArrivedAtBoss()
 
 function void Coop.onBossArrivedMessage(u8 sender, u16 size)
 {
-	if (size < 12 || sender == Net.getLocalPlayerId())
+	if (size < 14 || sender == Net.getLocalPlayerId())
 		return
 	if ((Coop.getHostSettings() & HOST_SETTING_BOSS_PULL) == 0)
 		return
 
 	// Only if we're in the same stage, playing normally, and not at a boss ourselves
-	if (!Coop.isInLevel() || global.stage_type != 0 || level.boss_encounter != 0 || global.game.paused != 0)
+	if (!Coop.isInLevel() || global.stage_type != 0 || Coop.isInBossFight() || global.game.paused != 0)
 		return
 	if (u16[COOP_MEM_RECV + 2] != global.zone_act.apparent)
 		return
@@ -416,7 +679,32 @@ function void Coop.onBossArrivedMessage(u8 sender, u16 size)
 	if (u8[0xffffb005] != base_state.NORMAL || level.restart != 0)
 		return
 
-	Coop.teleportToPosition(u16[COOP_MEM_RECV + 4], u16[COOP_MEM_RECV + 6], u16[COOP_MEM_RECV + 8], u16[COOP_MEM_RECV + 10])
+	Coop.requestTeleport(sender)
+}
+
+
+// Someone in our stage is fighting a boss while we weren't there: go to them, if the host wants everyone at the boss
+function void Coop.joinBossInProgress()
+{
+	if ((Coop.getHostSettings() & HOST_SETTING_BOSS_PULL) == 0)
+		return
+	if (Coop.isInBossFight() || u8[0xffffb005] != base_state.NORMAL || Coop.tp.awaiting != 0xff)
+		return
+	if (Coop.boss.joinedStage == global.zone_act)
+		return
+
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		if (!Coop.canTeleportTo(id))
+			continue
+		u32 data = Coop.getPlayerBlock(id) + 0x10
+		if ((u8[data + 0x0f] & PRESENCE_FLAG2_IN_BOSS) && (u8[data + 0x0c] & PRESENCE_FLAG_DEAD) == 0)
+		{
+			Coop.boss.joinedStage = global.zone_act
+			Coop.requestTeleport(id)
+			return
+		}
+	}
 }
 
 
@@ -431,6 +719,8 @@ function bool Coop.isEveryoneAtBoss()
 		if (u8[block] == 0 || u16[block + 0x10 + 0x02] != global.zone_act.apparent)
 			continue		// Not in this stage (e.g. still in a menu): don't wait for them
 		u32 data = block + 0x10
+		if (u8[data + 0x0f] & PRESENCE_FLAG2_AWAY)
+			return false		// E.g. in a special stage: will be back
 		if ((u8[data + 0x0f] & PRESENCE_FLAG2_IN_BOSS) == 0 && (u8[data + 0x0c] & PRESENCE_FLAG_DEAD) == 0)
 			return false
 	}
@@ -439,8 +729,16 @@ function bool Coop.isEveryoneAtBoss()
 
 
 // Called by the game once per frame during gameplay -- we use it to hold the game at the boss, the same way the pause menu does
+//# address-hook(0x0013e4) end(0x0014e4)
 function void UpdateGamePause()
 {
+	// "Next act" countdown running: Start skips it (instead of pausing), e.g. after dying with no chance to get there in time
+	if (Coop.stage.pendingActive && Coop.stage.pendingTimer > 0 && global.game.paused == 0 && Input.buttonPressed(BUTTON_START))
+	{
+		Coop.stage.pendingTimer = 0
+		return
+	}
+
 	base.UpdateGamePause()
 
 	if (!Coop.boss.waiting)
@@ -448,7 +746,7 @@ function void UpdateGamePause()
 
 	while (true)
 	{
-		if (!Net.isOnline() || Coop.isEveryoneAtBoss() || level.boss_encounter == 0)
+		if (!Net.isOnline() || Coop.isEveryoneAtBoss() || !Coop.isInBossFight())
 			break
 
 		// Safety: give up waiting after a minute, or when the player presses Start
@@ -472,4 +770,156 @@ function void UpdateGamePause()
 
 	Renderer.resetLifetimeContext(1)
 	Coop.boss.waiting = false
+}
+
+
+//-------------------------------------------------------//
+// Keep the world running while spectating               //
+//-------------------------------------------------------//
+
+// The original game freezes everything except the characters while the main character is dead (objects only get drawn).
+// While spectating, we run all objects normally instead, so the boss keeps fighting the others and gets hit.
+//  -> The dead character stays in its inactive state, so it doesn't interact with anything.
+//# address-hook(0x01aada) end(0x01ab18)
+function void UpdateGameObjects()
+{
+	if (!Coop.boss.spectating || competition_mode.active)
+	{
+		base.UpdateGameObjects()
+		return
+	}
+
+	// Same as the game's normal case: go through all 110 object slots
+	A0 = 0xffffb000
+	D7 = 0x6d
+	updateGameObjectLoop()
+}
+
+// Same for the oscillating numbers (used by moving platforms etc.) and auto-scrolling (used during some bosses)
+//# address-hook(0x00773c) end(0x007790)
+function void UpdateOscillatingNumbers()
+{
+	if (!Coop.boss.spectating)
+	{
+		base.UpdateOscillatingNumbers()
+		return
+	}
+	u8 baseState = u8[0xffffb005]
+	u8[0xffffb005] = base_state.NORMAL
+	base.UpdateOscillatingNumbers()
+	u8[0xffffb005] = baseState
+}
+
+//# address-hook(0x04f33c) end(0x04f34c)
+function void UpdateSpecialScrolling()
+{
+	if (!Coop.boss.spectating)
+	{
+		base.UpdateSpecialScrolling()
+		return
+	}
+	u8 baseState = u8[0xffffb005]
+	u8[0xffffb005] = base_state.NORMAL
+	base.UpdateSpecialScrolling()
+	u8[0xffffb005] = baseState
+}
+
+
+//-------------------------------------------------------//
+// Lava Reef 1 boss: the same hand for everyone          //
+//-------------------------------------------------------//
+
+// The big hand follows player 1 sideways -- that's whoever plays on each PC, so everyone saw it somewhere else.
+// Online, every game has it follow the same player instead: the first one (by player number) who is alive at the boss.
+function u16 Coop.getSharedBossTargetX()
+{
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		if (id == Net.getLocalPlayerId())
+		{
+			if (u8[0xffffb005] < base_state.DIED)
+				return u16[0xffffb000 + 0x10]
+			continue
+		}
+		if (!Coop.canTeleportTo(id))
+			continue
+		u32 data = Coop.getPlayerBlock(id) + 0x10
+		if ((u8[data + 0x0c] & PRESENCE_FLAG_DEAD) == 0 && (u8[data + 0x0f] & PRESENCE_FLAG2_IN_BOSS))
+			return u16[data + 0x04]
+	}
+	return u16[0xffffb000 + 0x10]
+}
+
+//# address-hook(0x07867c) end(0x0786a0)
+function void fn07867c()
+{
+	// The game's own code (or a boss mod's, like Agent Stone's) runs first and picks the speed
+	base.fn07867c()
+	if (!Net.isOnline())
+		return
+
+	// ... then online it's pointed at the shared target instead of our own player
+	if ((global.framecounter.low & 0x0f) == 0)
+	{
+		D2.u16 = objA0.position.x.u16 - Coop.getSharedBossTargetX()
+		bool goRight = (D2.s16 < 0)
+		D2.u16 = abs(D2.s16)
+		s16 speed = abs(objA0.velocity.x)
+		if (D2.u16 <= 8)
+			speed = 0
+		else if (speed == 0)
+			speed = abs(s16[0x0786a2 + (goRight ? 2 : 0)])
+		objA0.velocity.x = goRight ? speed : -speed
+	}
+}
+
+
+//-------------------------------------------------------//
+// Never stuck in the win pose                           //
+//-------------------------------------------------------//
+
+// After an act 1 boss, the boss object ends the win pose once the results are over. Online, things like a teleport or
+// a hit from someone else around the boss's end can leave the character in it, unable to move. So if the results are
+// over and the act already counts as act 2, but we're still posing after 1.5 seconds, we end it ourselves.
+global u8 Coop.boss.winPoseTimer
+
+function void Coop.winPoseSafety()
+{
+	A1 = 0xffffb000
+	bool stuck = (objA1.state == char.state.WIN_POSE) && (u8[A1 + 0x2e] != 0) && (level.wait_for_results == 0) && (global.zone_act != global.zone_act.apparent) && (u8[A1 + 0x05] < base_state.DIED)
+	if (!stuck || global.game.paused != 0)
+	{
+		if (!stuck)
+			Coop.boss.winPoseTimer = 0
+		return
+	}
+
+	++Coop.boss.winPoseTimer
+	if (Coop.boss.winPoseTimer >= 90)
+	{
+		Coop.boss.winPoseTimer = 0
+		StopCharacterWinPose()
+	}
+}
+
+
+//-------------------------------------------------------//
+// Agent Stone mod: same minibosses for everyone         //
+//-------------------------------------------------------//
+
+// The "Stone 3 A.I.R." mod replaces the Flying Battery 1 and Sandopolis 1 minibosses only for Knuckles (asking these two
+// functions, which it made for other mods to change). Online, everyone gets Stone's versions: otherwise a mixed team
+// would each fight a different boss there, without shared health. (Without that mod, nothing calls these.)
+function bool Stone.canFightStoneGapsule()
+{
+	if (Net.isOnline())
+		return true
+	return base.Stone.canFightStoneGapsule()
+}
+
+function bool Stone.canFightStoneBuggy()
+{
+	if (Net.isOnline())
+		return true
+	return base.Stone.canFightStoneBuggy()
 }

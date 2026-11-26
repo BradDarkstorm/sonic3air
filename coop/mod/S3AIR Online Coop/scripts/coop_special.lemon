@@ -1,0 +1,431 @@
+//-------------------------------------------------------//
+// Online Co-op: special stages together                 //
+//-------------------------------------------------------//
+
+// How it works:
+//  - When someone jumps into a giant ring, everyone else in the same stage (playing normally, not in a boss fight)
+//    gets pulled into the special stage too. That uses the same steps as the giant ring, so they come back to the
+//    spot where they were standing afterwards.
+//  - Everyone plays their own Blue Spheres stage. When you're done (won or lost), the results screen waits with
+//    "WAITING FOR OTHERS" until everyone else is done too.
+//  - If anyone won, everyone gets that emerald -- including players who weren't in the special stage.
+
+global u8   Coop.special.lastGameMode
+global bool Coop.special.inRun			// We're in a special stage run (from entering until back in the level)
+global bool Coop.special.pulled			// We got pulled in by someone else
+global bool Coop.special.sentResult
+global u8   Coop.special.wonChaos		// Chaos Emeralds others won in this run (one bit per emerald index)
+global u8   Coop.special.wonSuper		// Super Emeralds others won in this run -- in the emerald cave, everyone can be in
+									// a different Super Emerald's stage, so there can be several
+global u8   Coop.special.startChaos
+global u8   Coop.special.startSuper
+global u16  Coop.special.waitTimer
+global bool Coop.special.atEnd			// Reached the end of our results screen (waiting for the others there)
+
+
+function void Coop.specialUpdate()
+{
+	if (!Net.isOnline())
+	{
+		Coop.special.inRun = false
+		Coop.special.pulled = false
+		Coop.special.lastGameMode = global.game_mode & 0x7f
+		return
+	}
+
+	u8 mode = global.game_mode & 0x7f
+	u8 lastMode = Coop.special.lastGameMode
+	Coop.special.lastGameMode = mode
+
+	// Just entered a special stage
+	if (mode == 0x34 && lastMode != 0x34 && competition_mode.active == 0)
+	{
+		Coop.special.inRun = true
+		Coop.special.sentResult = false
+		Coop.special.wonChaos = 0
+		Coop.special.wonSuper = 0
+		Coop.special.waitTimer = 0
+		Coop.special.atEnd = false
+		Coop.special.startChaos = global.chaos_emeralds
+		Coop.special.startSuper = global.super_emeralds
+
+		if (!Coop.special.pulled)
+		{
+			// We jumped into a giant ring ourselves: take everyone else along
+			u32 msg = COOP_MEM_SEND
+			u8[msg + 0] = MSG_SPECIAL_ENTER
+			u8[msg + 1] = global.sk_bluespheres					// 1 = Super Emerald stage (from the emerald cave)
+			u16[msg + 2] = level.backup.zone_act.apparent		// The stage we came from
+			u16[msg + 4] = level.backup.zone_act
+			u8[msg + 6] = global.next_bluespheres				// Which stage
+			u8[msg + 7] = 0
+			u32[msg + 8] = level.giantrings_clear				// Includes the ring we just used
+			Net.send(NET_TARGET_ALL, msg, 12, true)
+		}
+	}
+
+	// Special stage is over (results screen): tell everyone how it went
+	if (mode == 0x48 && Coop.special.inRun && !Coop.special.sentResult)
+	{
+		Coop.special.sentResult = true
+		// (Our own win is already ours: the game gave it to us)
+		bool won = (global.chaos_emeralds > Coop.special.startChaos || global.super_emeralds > Coop.special.startSuper)
+
+		u32 msg = COOP_MEM_SEND
+		u8[msg + 0] = MSG_SPECIAL_RESULT
+		u8[msg + 1] = won ? 1 : 0
+		u8[msg + 2] = global.next_bluespheres
+		u8[msg + 3] = global.sk_bluespheres
+		Net.send(NET_TARGET_ALL, msg, 4, true)
+	}
+
+	// Back in the level: run is over
+	if (mode == 0x0c && lastMode != 0x0c && Coop.special.inRun)
+	{
+		Coop.special.inRun = false
+		Coop.special.pulled = false
+	}
+}
+
+
+// Flags for our presence messages (PRESENCE_FLAG2_*)
+function u8 Coop.getSpecialFlags()
+{
+	if (!Coop.special.inRun)
+		return 0
+	// "Done" only once we're at the very end of the results screen, so everyone goes back to the level together
+	u8 mode = global.game_mode & 0x7f
+	if (mode != 0x34 && mode != 0x48)
+		return 0
+	return Coop.special.atEnd ? (PRESENCE_FLAG2_IN_SPECIAL | PRESENCE_FLAG2_SPECIAL_DONE) : PRESENCE_FLAG2_IN_SPECIAL
+}
+
+
+// In a bonus stage (entered from a starpost) or the emerald cave (from a giant ring)? Only a visit, we go back afterwards
+function bool Coop.isVisitingStage()
+{
+	return (global.zone_act >= 0x1300 && global.zone_act < 0x1600) || global.zone_act == COOP_STAGE_CAVE
+}
+
+
+// The stage we're playing (in a bonus stage or the emerald cave: the one we came from)
+function u16 Coop.getHomeStage()
+{
+	if (global.zone_act == COOP_STAGE_CAVE)
+		return level.backup.zone_act.apparent
+	if (global.zone_act >= 0x1300 && global.zone_act < 0x1600)
+		return checkpoint.zone_act.apparent		// Bonus stages bring us back to the starpost
+	return global.zone_act.apparent
+}
+
+
+// Are we in a state where we can be taken along somewhere?
+function bool Coop.canBePulled()
+{
+	if (Coop.isInBossFight() || global.game.paused != 0 || level.restart != 0 || u8[0xffffb005] != base_state.NORMAL)
+		return false
+	if (Coop.boss.waiting || Coop.tp.awaiting != 0xff)
+		return false
+	return true
+}
+
+
+// Someone jumped into a giant ring: come along, if we're playing normally in the same stage
+function void Coop.onSpecialEnterMessage(u8 sender, u16 size)
+{
+	if (size < 12 || sender == Net.getLocalPlayerId())
+		return
+	if (!Coop.isInLevel() || u16[COOP_MEM_RECV + 2] != Coop.getHomeStage())
+		return
+
+	// Super Emerald stage, started in the emerald cave: come along if we're in the cave too
+	//  -> Same as what the Super Emerald in the cave does (see "hpz_superemerald.lemon")
+	if (u8[COOP_MEM_RECV + 1] != 0)
+	{
+		if (global.zone_act != COOP_STAGE_CAVE || !Coop.canBePulled())
+			return
+		Coop.special.pulled = true
+		playSound(0xaf)
+		global.next_bluespheres = u8[COOP_MEM_RECV + 6]
+		global.stage_type = 1
+		global.game_mode = 0x34		// Special Stage
+		global.in_extra_stage = 1
+		global.sk_bluespheres = 1
+		checkpoint.number = level.backup.checkpoint
+		global.shields_backup_2 = u8[0xffffb000 + 0x2b]
+		return
+	}
+
+	if (global.stage_type != 0)
+		return
+
+	// The ring they used is gone for us too (also if we don't come along)
+	if (u16[COOP_MEM_RECV + 4] == global.zone_act)
+	{
+		level.giantrings_clear |= u32[COOP_MEM_RECV + 8]
+		Coop.rings.lastMask = level.giantrings_clear
+	}
+
+	if (!Coop.canBePulled())
+		return
+
+	Coop.special.pulled = true
+
+	// Same as what the giant ring does (see "fn06185c" and "fn061892"), with ourselves as the "ring" position
+	A0 = 0xffffb000
+	playSound(0xaf)
+	fn01bb7e()		// Let currently loaded objects respawn when coming back
+	fn02d1cc()		// Save where to come back to (uses A0's position)
+	global.sk_bluespheres = 0
+	global.stage_type = 1
+	global.game_mode = 0x34		// Special Stage
+	global.in_extra_stage = 1
+}
+
+
+function void Coop.onSpecialResultMessage(u8 sender, u16 size)
+{
+	if (size < 4 || sender == Net.getLocalPlayerId() || u8[COOP_MEM_RECV + 1] == 0)
+		return
+
+	// Someone won an emerald
+	u8 index = u8[COOP_MEM_RECV + 2]
+	u8 sk = u8[COOP_MEM_RECV + 3]
+	if (Coop.special.inRun)
+	{
+		// Applied when we're done with our own stage, see "fn02e512" below -- collected, as others may win different ones
+		if (index < 7)
+		{
+			if (sk != 0)
+				Coop.special.wonSuper |= (1 << index)
+			else
+				Coop.special.wonChaos |= (1 << index)
+		}
+	}
+	else
+	{
+		// We weren't in the special stage (e.g. in a boss fight): still get it
+		Coop.giveEmerald(index, sk)
+	}
+}
+
+
+// Gives an emerald, the same way Blue Spheres does when winning (if we don't have it already)
+function void Coop.giveEmerald(u8 index, u8 sk)
+{
+	if (index >= 7)
+		return
+	u32 counter = (sk != 0) ? 0xffffffb1 : 0xffffffb0		// global.super_emeralds or global.chaos_emeralds
+	u32 state = 0xffffffb2 + u32(index)						// Emerald collection state: 0 = none, 1 = Chaos Emerald, 2 = Chaos Emerald given to the Master Emerald, 3 = Super Emerald
+	u8 wanted = (sk != 0) ? 3 : 1
+	if (u8[counter] < 7 && (u8[state] & 0x03) < wanted)
+	{
+		// (For a Super Emerald, the Chaos Emerald is already there, so the old "bit 0 not set yet" check never gave it)
+		++u8[counter]
+		u8[state] = (u8[state] & ~0x03) | wanted
+
+		// The game already saved after the special stage, before we got here -- so save the emerald now
+		CheckSaveGameSlotAfterBlueSpheres()
+	}
+}
+
+
+// Is anyone else still playing their special stage?
+function bool Coop.isAnyoneStillInSpecial()
+{
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		if (id == Net.getLocalPlayerId() || !Net.isPlayerConnected(id))
+			continue
+		u32 block = Coop.getPlayerBlock(id)
+		if (u8[block] == 0)
+			continue
+		u8 flags2 = u8[block + 0x10 + 0x0f]
+		if ((flags2 & PRESENCE_FLAG2_IN_SPECIAL) && (flags2 & PRESENCE_FLAG2_SPECIAL_DONE) == 0)
+			return true
+	}
+	return false
+}
+
+
+// Last step of the special stage results screen, called every frame until it sends us back to the level.
+// We hold here until everyone is done, then hand out the emerald if someone won it.
+//  -> Declares the same address as the original, as the game calls it through its address
+//# address-hook(0x02e512) end(0x02e5be)
+function void fn02e512()
+{
+	if (Net.isOnline() && Coop.special.inRun)
+	{
+		Coop.special.atEnd = true
+		++Coop.special.waitTimer
+		bool timeout = (Coop.special.waitTimer > 60 * 120)		// Don't wait longer than 2 minutes
+		if (Coop.isAnyoneStillInSpecial() && !timeout)
+		{
+			s32 px = getScreenWidth() / 2
+			Renderer.drawRect(px - 110, 186, 220, 22, 0x000000a0, 0xfe00, false)
+			Renderer.drawText(COOP_TP_FONT, px, 197, "WAITING FOR OTHERS...", 0xffff60ff, 5, 0, 0xfe10, false)
+			return
+		}
+
+		// Everyone's done: whatever others won, we get too
+		for (u8 i = 0; i < 7; ++i)
+		{
+			if (Coop.special.wonChaos & (1 << i))
+				Coop.giveEmerald(i, 0)
+			if (Coop.special.wonSuper & (1 << i))
+				Coop.giveEmerald(i, 1)
+		}
+		Coop.special.wonChaos = 0
+		Coop.special.wonSuper = 0
+	}
+
+	base.fn02e512()
+}
+
+
+//-------------------------------------------------------//
+// Used giant rings are gone for everyone                //
+//-------------------------------------------------------//
+
+// The game keeps one bit per giant ring of the act in "level.giantrings_clear" (set when it gets used).
+// We share these bits, so a ring someone used (for a special stage, or 50 rings) is gone for everybody.
+
+global u32 Coop.rings.lastMask
+global u16 Coop.rings.lastStage
+global u16 Coop.rings.resendTimer
+
+
+function void Coop.giantRingsUpdate()
+{
+	if (!Net.isOnline() || !Coop.isInLevel() || global.stage_type != 0)
+		return
+
+	// New act: start over
+	if (Coop.rings.lastStage != global.zone_act)
+	{
+		Coop.rings.lastStage = global.zone_act
+		Coop.rings.lastMask = level.giantrings_clear
+		Coop.rings.resendTimer = 0
+	}
+
+	// Send when something changed, and every few seconds so late joiners get it too
+	if (Coop.rings.resendTimer > 0)
+		--Coop.rings.resendTimer
+	u32 mask = level.giantrings_clear
+	if (mask != Coop.rings.lastMask || (mask != 0 && Coop.rings.resendTimer == 0))
+	{
+		Coop.rings.lastMask = mask
+		Coop.rings.resendTimer = 300
+
+		u32 msg = COOP_MEM_SEND
+		u8[msg + 0] = MSG_GIANT_RINGS
+		u8[msg + 1] = 0
+		u16[msg + 2] = global.zone_act
+		u32[msg + 4] = mask
+		Net.send(NET_TARGET_ALL, msg, 8, true)
+	}
+}
+
+
+function void Coop.onGiantRingsMessage(u8 sender, u16 size)
+{
+	if (size < 8 || sender == Net.getLocalPlayerId())
+		return
+	if (!Coop.isInLevel() || global.stage_type != 0 || u16[COOP_MEM_RECV + 2] != global.zone_act)
+		return
+
+	u32 newBits = u32[COOP_MEM_RECV + 4] & ~level.giantrings_clear
+	if (newBits == 0)
+		return
+	level.giantrings_clear |= newBits
+	Coop.rings.lastMask = level.giantrings_clear
+	Coop.removeGiantRings(newBits)
+}
+
+
+// Remove giant rings that are used up now, if they're around right now (and nobody's jumping into them)
+function void Coop.removeGiantRings(u32 newBits)
+{
+	u32 backupA0 = A0
+	for (u32 address = 0xffffb128; address < 0xffffcfcb; address += 0x4a)
+	{
+		if (u32[address] != addressof(GiantRing.BaseUpdate) || u8[address + 0x05] > 0x02)
+			continue
+		if ((newBits & (1 << u8[address + 0x2c])) == 0)
+			continue
+		A0 = address
+		UnloadObject()
+	}
+	A0 = backupA0
+}
+
+
+//-------------------------------------------------------//
+// Giant rings to the Hidden Palace emerald cave         //
+//-------------------------------------------------------//
+
+// With all 7 Chaos Emeralds, giant rings in Sonic & Knuckles zones lead to the Hidden Palace emerald cave, where a
+// Super Emerald stage can be started. When someone jumps into such a ring, everyone in the same stage comes along
+// to the cave (the ring is gone for everyone), so they can all go into the Super Emerald stage together.
+
+global bool Coop.special.cavePulling
+
+
+// The giant ring leads to the emerald cave
+//  -> Declares the same address as the original, as the game calls it through its address
+//# address-hook(0x0618ac) end(0x0618ca)
+function void fn0618ac()
+{
+	if (Net.isOnline() && !Coop.special.cavePulling)
+	{
+		// "fn02d1cc" was already called by the ring, so the backup is the stage we came from
+		u32 mask = level.giantrings_clear
+		if (objA0.subtype2c < 32)
+			mask |= (1 << objA0.subtype2c)
+
+		u32 msg = COOP_MEM_SEND
+		u8[msg + 0] = MSG_SUPER_RING
+		u8[msg + 1] = 0
+		u16[msg + 2] = level.backup.zone_act.apparent
+		u16[msg + 4] = level.backup.zone_act
+		u16[msg + 6] = 0
+		u32[msg + 8] = mask
+		Net.send(NET_TARGET_ALL, msg, 12, true)
+	}
+	base.fn0618ac()
+}
+
+
+function void Coop.onSuperRingMessage(u8 sender, u16 size)
+{
+	if (size < 12 || sender == Net.getLocalPlayerId())
+		return
+	if (!Coop.isInLevel() || global.stage_type != 0 || u16[COOP_MEM_RECV + 2] != global.zone_act.apparent)
+		return
+
+	// The ring is gone for us too (also if we don't come along)
+	if (u16[COOP_MEM_RECV + 4] == global.zone_act)
+	{
+		u32 newBits = u32[COOP_MEM_RECV + 8] & ~level.giantrings_clear
+		level.giantrings_clear |= newBits
+		Coop.rings.lastMask = level.giantrings_clear
+		Coop.removeGiantRings(newBits)
+	}
+
+	if (!Coop.canBePulled())
+		return
+
+	// Same as the giant ring does (see "fn06185c" and "fn0618ac"), with ourselves as the "ring" position
+	Coop.special.cavePulling = true
+	A0 = 0xffffb000
+	playSound(0xaf)
+	fn01bb7e()		// Let currently loaded objects respawn when coming back
+	fn02d1cc()		// Save where to come back to (uses A0's position)
+	global.stage_type = 2
+	global.zone_act = COOP_STAGE_CAVE
+	global.zone_act.apparent = COOP_STAGE_CAVE
+	checkpoint.number = 0
+	level.restart.u8 = 1
+	global.in_extra_stage = 1
+	Coop.special.cavePulling = false
+}

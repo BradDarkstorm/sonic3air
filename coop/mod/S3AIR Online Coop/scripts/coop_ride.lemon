@@ -1,0 +1,942 @@
+//-------------------------------------------------------//
+// Online Co-op: riding on other players                 //
+//-------------------------------------------------------//
+
+// Who can be ridden:
+//  - Characters whose mod says so (Fat Amy in her ball mode), with two globals:
+//     - "Ride.mount.active": 1 while player 1 can be ridden
+//     - "Ride.mount.top":    where a rider's center goes, relative to the character's center (negative = above)
+//    In return, "Coop.ride.riders" tells the character mod how many others ride on its player right now.
+//  - Knuckles, and characters based on him: leap onto him while he glides (you lie on his back, in the lifted pose,
+//    facing his way) or climbs (you hang on his back, in the MGZ pulley pose). When he drops out of the glide or jumps
+//    off the wall, you curl up and stay on until he lands; gliding again gets you back into the lifted pose.
+//    Him landing, pulling himself up a ledge (you get a hop up onto it), or you jumping off ends the ride.
+//
+// Like Tails carrying, each game does the riding for its own character, using the other's position from the network.
+// As little as possible breaks a ride once it's going:
+//  - Objects taking over the one you ride (AIZ ziplines, HCZ hands and bars, MGZ pulleys, tubes, ...): you hold on,
+//    hanging below them when they hang from something ("Ride.mount.hold" from the character mod: same while ridden)
+//  - Either of you getting hit: you lose rings as usual, but stay on
+//  - Act transitions, or their data coming in late: you keep going their way for up to 3 seconds until they're back
+// Dying, them leaving, or jumping off ends it. While riding, solid objects ignore you.
+
+// Presence +0x15: ride flags
+constant u8 PRESENCE_RIDE_MOUNT		= 0x01		// Can be got on right now (+0x16: s8 rider offset, for the "stand" pose)
+constant u8 PRESENCE_RIDE_RIDING	= 0x02		// Riding on someone (+0x17: their player ID)
+constant u8 PRESENCE_RIDE_KEEP		= 0x04		// Those riding already stay on
+constant u8 PRESENCE_RIDE_LEDGE		= 0x08		// Knuckles pulls himself up a ledge: riders hop off onto it
+constant u8 PRESENCE_RIDE_POSE		= 0x70		// Rider pose, see RIDE_POSE_* (shifted left by 4)
+constant u8 PRESENCE_RIDE_FLAME		= 0x80		// Flame boost: as a rider, we boost our mount; otherwise we're boosting (draw the flame aura)
+
+constant u8 RIDE_POSE_STAND			= 0			// Standing / running on top (Fat Amy's ball)
+constant u8 RIDE_POSE_LIFT			= 1			// Lying on a gliding Knuckles' back (lifted pose)
+constant u8 RIDE_POSE_CLIMB			= 2			// Hanging on a climbing Knuckles' back (MGZ pulley pose)
+constant u8 RIDE_POSE_JUMP			= 3			// Curled up, on Knuckles falling or jumping (or something has him)
+constant u8 RIDE_POSE_HANG			= 4			// Hanging below them, while they hang from something (MGZ pulley pose)
+constant u8 RIDE_POSE_WIN			= 5			// On top, doing the victory pose (they're doing theirs)
+
+global u8   Coop.ride.on = 0xff		// Player ID of the one we ride on, or 0xff
+global u8   Coop.ride.timeout		// Frames until we can get on again
+global bool Coop.ride.invinc		// We set the invincible flag for riding (to bowl through enemies)
+global u8   Coop.ride.riders		// For the character mod: how many others ride on us
+global u8   Coop.ride.lastPose		// Pose while riding, last frame
+global u16  Coop.ride.spotX			// Result of "Coop.getRideSpot"
+global u16  Coop.ride.spotY
+global u8   Coop.ride.grace			// Frames we've been holding on without being able to see them
+
+// Pressing B on Fat Amy (a character mod's standing-pose mount): never jumps off, but (unless the rider's own mod uses B):
+//  - Sonic and characters based on him: thrust her forward, 10 second cooldown
+//  - Tails and characters based on him: take off flying, carrying her (swap places)
+//  - Knuckles and characters based on him: "power ball" -- he curls up into a ball, and for 10 seconds both are
+//    invincible (enemies and bosses they bump into get hit) and she gets a higher top speed; 20 second cooldown
+constant u8  RIDE_ACTION_BOOST		= 1
+constant u8  RIDE_ACTION_SWAP		= 2
+constant u8  RIDE_ACTION_POWER		= 3
+constant u16 RIDE_BOOST_COOLDOWN	= 600
+constant u16 RIDE_POWER_COOLDOWN	= 1200
+constant u16 RIDE_POWER_TIME		= 600
+constant s16 RIDE_BOOST_SPEED		= 0x0c00
+global u16  Coop.ride.boostCooldown
+global u16  Coop.ride.powerCooldown
+global u16  Coop.ride.powerTimer	// Power ball running: invincible (and as the rider: curled up)
+global u8   Coop.ride.swapFrom = 0xff	// (as the one ridden) player ID of a rider who's about to carry us
+global u8   Coop.ride.swapTimer
+
+// Flame boost (Blaze mod): a rider who can ("Ride.flameBoost" != 0) holds B on Knuckles gliding or Amy XL's ball,
+// which gives the mount speed and a flame aura, for as long as it's held; the Blaze mod takes the rings for it
+global bool Coop.ride.flameHeld		// (as the rider) holding B for it right now; the Blaze mod reads this
+global bool Coop.ride.flameBoosted	// (as the mount) a rider is boosting us right now
+global bool Coop.ride.flameWas
+
+// For character mods: whether we're being carried by Tails or riding on someone right now
+global bool Coop.passenger
+
+// Time stop shared with a helper (Sakuya mod): as the passenger, the character mod sets "Ride.timeStop" while its time
+// stop is on (PRESENCE_FLAG2_TIMESTOP); as the one carrying or being ridden, "Coop.timeStop" is 1 while a
+// passenger of ours has time stopped, so the character mod stops it here too
+global u8 Coop.timeStop
+// ... and they can claim buttons for their own use while doing that (e.g. Nack's popgun: "Ride.shootButton" = CONTROL_B;
+// Cream: "Ride.shootButton.cream", Reimu: "Ride.shootButton.reimu", Sakuya: "Ride.shootButton.sakuya"),
+// those don't make you let go then
+
+
+// Buttons a character mod claims for its own ability while riding / being carried
+function u8 Coop.getClaimedButtons()
+{
+	// One per character mod: Nack, Cream, Reimu
+	u8 claimed = u8(System.getGlobalVariableValueByName("Ride.shootButton"))
+	claimed |= u8(System.getGlobalVariableValueByName("Ride.shootButton.cream"))
+	claimed |= u8(System.getGlobalVariableValueByName("Ride.shootButton.reimu"))
+	claimed |= u8(System.getGlobalVariableValueByName("Ride.shootButton.sakuya"))
+	return claimed
+}
+
+// Buttons that make us let go / jump off
+function u8 Coop.getDismountButtons()
+{
+	return CONTROL_ABC & ~Coop.getClaimedButtons()
+}
+
+
+function bool Coop.isRideable()
+{
+	return System.getGlobalVariableValueByName("Ride.mount.active") != 0
+}
+
+function s8 Coop.getRideTop()
+{
+	return s8(System.getGlobalVariableValueByName("Ride.mount.top"))
+}
+
+// Our own ride flags (PRESENCE_RIDE_MOUNT / KEEP / LEDGE and the pose)
+function u8 Coop.getOwnMountFlags()
+{
+	u32 p = 0xffffb000
+	u8 baseState = u8[p + 0x05]
+	if ((baseState != base_state.NORMAL && baseState != base_state.HURT) || debug_mode.state != 0)
+		return 0
+
+	// Hit, or an object has us (zipline, hand, bar, pulley, tube, ...)
+	bool held = (baseState == base_state.HURT) || (u8[p + 0x2e] != 0)
+	u8 state = u8[p + 0x20]
+	bool hanging = held && ((u8[p + 0x2e] & control_flag.DISABLE_ANIMATION) || state == char.state.HANGING || state == char.state.PULLEY || state == char.state.HOLDING_ON)
+
+	// Character mod (Fat Amy's ball): standing pose
+	if (!held && Coop.isRideable())
+		return PRESENCE_RIDE_MOUNT | PRESENCE_RIDE_KEEP
+	if (System.getGlobalVariableValueByName("Ride.mount.hold") != 0)
+	{
+		if (state == char.state.WIN_POSE)
+			return PRESENCE_RIDE_KEEP | (RIDE_POSE_WIN << 4)
+		return PRESENCE_RIDE_KEEP | ((hanging ? RIDE_POSE_HANG : RIDE_POSE_STAND) << 4)
+	}
+
+	// Knuckles (and characters based on him), unless carried or riding himself
+	if (u8[p + 0x38] != CHARACTER_KNUCKLES || Coop.ride.on != 0xff || Coop.carry.by != 0xff)
+		return 0
+	if (held)
+	{
+		if (Coop.ride.riders == 0)
+			return 0		// Nobody to keep
+		return PRESENCE_RIDE_KEEP | ((hanging ? RIDE_POSE_HANG : RIDE_POSE_JUMP) << 4)
+	}
+	u8 djs = u8[p + 0x2f]
+	if (djs == 1)
+		return PRESENCE_RIDE_MOUNT | PRESENCE_RIDE_KEEP | (RIDE_POSE_LIFT << 4)		// Gliding
+	if (djs == 4)
+		return PRESENCE_RIDE_MOUNT | PRESENCE_RIDE_KEEP | (RIDE_POSE_CLIMB << 4)	// Climbing
+	if (djs == 5)
+		return PRESENCE_RIDE_LEDGE													// Pulling himself up
+	if (u8[p + 0x2a] & char.flag.IN_AIR)
+		return PRESENCE_RIDE_KEEP | (RIDE_POSE_JUMP << 4)							// Falling or jumping: riders stay on, curled up
+	return 0
+}
+
+// Where a rider goes, for a mount at (x, y) with these ride flags -> Coop.ride.spotX / spotY
+function void Coop.getRideSpot(u8 flags, s8 top, u16 x, u16 y, bool facingLeft)
+{
+	u8 pose = (flags & PRESENCE_RIDE_POSE) >> 4
+	s16 dir = facingLeft ? -1 : 1
+	s16 dx = 0
+	s16 dy = s16(top)
+	if (pose == RIDE_POSE_LIFT)
+	{
+		dx = -4 * dir
+		dy = -14
+	}
+	else if (pose == RIDE_POSE_CLIMB)
+	{
+		dx = -14 * dir		// Behind him (he faces the wall)
+		dy = -2
+	}
+	else if (pose == RIDE_POSE_JUMP)
+	{
+		dy = -26
+	}
+	else if (pose == RIDE_POSE_HANG)
+	{
+		dy = 28		// Below them, holding on to their feet
+	}
+	Coop.ride.spotX = x + u16(dx)
+	Coop.ride.spotY = y + u16(global.inv_gravity ? -dy : dy)
+}
+
+// Presence part (+0x15 .. +0x17)
+function void Coop.writeRidePresence(u32 msg)
+{
+	u8 flags = Coop.getOwnMountFlags()
+	u8 ownPose = (flags & PRESENCE_RIDE_POSE) >> 4
+	s8 top = ((ownPose == RIDE_POSE_STAND || ownPose == RIDE_POSE_WIN) && (flags & PRESENCE_RIDE_KEEP)) ? Coop.getRideTop() : 0
+	if (Coop.ride.on != 0xff)
+		flags |= PRESENCE_RIDE_RIDING
+	if (Coop.ride.on != 0xff ? Coop.ride.flameHeld : (Coop.ride.flameBoosted || System.getGlobalVariableValueByName("Ride.flameAura") != 0))
+		flags |= PRESENCE_RIDE_FLAME
+	u8[msg + 0x15] = flags
+	s8[msg + 0x16] = top
+	u8[msg + 0x17] = (Coop.ride.on != 0xff) ? Coop.ride.on : Coop.carry.by
+}
+
+
+function void Coop.rideUpdate()
+{
+	A1 = 0xffffb000
+	if (global.game.paused == 0)
+		Coop.ride.flameHeld = false		// (set again below while riding and holding B)
+	if (Net.isOnline() && global.game_mode == 0x0c && global.stage_type == 0 && competition_mode.active == 0 && (global.game.paused != 0 || global.level_started == 0))
+	{
+		// Paused, or the level (re)starting / title card of an act transition: just wait
+		Coop.passenger = (Coop.ride.on != 0xff || Coop.carry.by != 0xff)
+		return
+	}
+	bool canRide = Net.isOnline() && Coop.isInLevel() && global.stage_type == 0 && global.game.paused == 0 && competition_mode.active == 0
+	if (!canRide)
+	{
+		if (Coop.ride.on != 0xff && global.game.paused == 0)
+			Coop.stopRide(false)
+		if (global.game.paused == 0)
+		{
+			Coop.ride.riders = 0
+			Coop.timeStop = 0
+		}
+		Coop.passenger = (Coop.ride.on != 0xff || Coop.carry.by != 0xff)
+		return
+	}
+
+	Coop.ride.riders = Coop.countRiders()
+	Coop.timeStop = Coop.isTimeStoppedForUs() ? 1 : 0
+	Coop.updateFlameBoost()
+	if (Coop.ride.boostCooldown != 0)
+		--Coop.ride.boostCooldown
+	if (Coop.ride.powerCooldown != 0)
+		--Coop.ride.powerCooldown
+	Coop.updatePower()
+
+	if (Coop.ride.on == 0xff)
+		Coop.checkRideStart()
+	else
+		Coop.updateRiding()
+	Coop.passenger = (Coop.ride.on != 0xff || Coop.carry.by != 0xff)
+}
+
+
+// Others riding on us
+function u8 Coop.countRiders()
+{
+	u8 count = 0
+	u8 own = Net.getLocalPlayerId()
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		// (Not checking for the same act: they may be holding on through an act transition)
+		if (id == own || !Net.isPlayerConnected(id))
+			continue
+		u32 block = Coop.getPlayerBlock(id)
+		if (u8[block] == 0 || u16[block + 2] > 60)
+			continue
+		u32 data = Coop.getPlayerBlock(id) + 0x10
+		if ((u8[data + 0x15] & PRESENCE_RIDE_RIDING) && u8[data + 0x17] == own)
+			++count
+	}
+	return count
+}
+
+
+// A passenger of ours (riding on us, or carried by our Tails) has stopped time
+function bool Coop.isTimeStoppedForUs()
+{
+	u8 own = Net.getLocalPlayerId()
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		if (id == own || !Net.isPlayerConnected(id))
+			continue
+		u32 block = Coop.getPlayerBlock(id)
+		if (u8[block] == 0 || u16[block + 2] > 60)
+			continue
+		u32 data = block + 0x10
+		if ((u8[data + 0x0f] & PRESENCE_FLAG2_TIMESTOP) && u8[data + 0x17] == own && (u8[data + 0x0c] & PRESENCE_FLAG_DEAD) == 0)
+			return true
+	}
+	return false
+}
+
+
+// Can we get on this one? (with "keep": can we stay on)
+function bool Coop.isMount(u8 id, bool keep)
+{
+	if (!Coop.canTeleportTo(id))
+		return false
+	u32 data = Coop.getPlayerBlock(id) + 0x10
+	u8 need = keep ? (PRESENCE_RIDE_MOUNT | PRESENCE_RIDE_KEEP) : PRESENCE_RIDE_MOUNT
+	return (u8[data + 0x15] & need) && (u8[data + 0x0c] & PRESENCE_FLAG_DEAD) == 0 && (u8[data + 0x15] & PRESENCE_RIDE_RIDING) == 0
+}
+
+function void Coop.getRemoteRideSpot(u8 id)
+{
+	u32 data = Coop.getPlayerBlock(id) + 0x10
+	Coop.getRideSpot(u8[data + 0x15], s8[data + 0x16], u16[data + 0x04], u16[data + 0x06], (u8[data + 0x0c] & PRESENCE_FLAG_FACING_LEFT) != 0)
+}
+
+
+function void Coop.checkRideStart()
+{
+	if (Coop.ride.timeout != 0)
+	{
+		--Coop.ride.timeout
+		return
+	}
+	if (Coop.carry.by != 0xff || Coop.isRideable() || (Coop.getOwnMountFlags() & PRESENCE_RIDE_MOUNT) || Coop.ride.riders > 0)
+		return		// Being carried, or can be ridden ourselves
+	if (u8[A1 + 0x05] != base_state.NORMAL || u8[A1 + 0x2e] != 0 || debug_mode.state != 0)
+		return
+	if ((objA1.flags2a & char.flag.IN_AIR) == 0)
+		return		// Only jumping or falling onto them
+
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		if (!Coop.isMount(id, false))
+			continue
+		u32 data = Coop.getPlayerBlock(id) + 0x10
+		u8 pose = (u8[data + 0x15] & PRESENCE_RIDE_POSE) >> 4
+		Coop.getRemoteRideSpot(id)
+		s16 dx = s16(objA1.position.x.u16 - Coop.ride.spotX)
+		s16 dy = s16(objA1.position.y.u16 - Coop.ride.spotY)
+		if (global.inv_gravity)
+			dy = -dy
+
+		bool hit = false
+		if (pose == RIDE_POSE_STAND)
+			hit = (objA1.velocity.y >= 0 && abs(dx) < 20 && dy >= -12 && dy <= 10)		// Landing on top
+		else
+			hit = (abs(dx) < 20 && abs(dy) < 20)		// Leaping onto Knuckles' back, from any side
+		if (hit)
+		{
+			Coop.ride.on = id
+			Coop.ride.invinc = false
+			Coop.ride.lastPose = 0xff
+			u8[A1 + 0x2e] = control_flag.DISABLE_UPDATE
+			u8[A1 + 0x40] = 0
+			objA1.hitbox_extends.x = u8[A1 + 0x45]
+			objA1.hitbox_extends.y = u8[A1 + 0x44]
+			playSound((pose == RIDE_POSE_STAND) ? 0x4c : SFX_GRAB)
+			Coop.updateRiding()
+			return
+		}
+	}
+}
+
+
+function void Coop.updateRiding()
+{
+	u8 id = Coop.ride.on
+	u32 data = Coop.getPlayerBlock(id) + 0x10
+
+	// Getting hit doesn't knock us off (the rings are gone, and we blink for a while, as usual)
+	if (u8[A1 + 0x05] == base_state.HURT)
+		u8[A1 + 0x05] = base_state.NORMAL
+	if (u8[A1 + 0x05] != base_state.NORMAL || !Net.isPlayerConnected(id))
+	{
+		Coop.stopRide(false)		// Died, or they left
+		return
+	}
+	u8[A1 + 0x2e] |= control_flag.DISABLE_UPDATE		// In case something let go of us
+
+	if (!Coop.canTeleportTo(id))
+	{
+		// Act transition (one of us is through already), or their data is late: keep going their way for a bit
+		if (Coop.ride.grace >= 180)
+		{
+			Coop.stopRide(false)
+			return
+		}
+		++Coop.ride.grace
+		u32[A1 + 0x10] += u32(s32(s16[data + 0x18]) << 8)
+		u32[A1 + 0x14] += u32(s32(s16[data + 0x1a]) << 8)
+		if (control.pad1.pressed & Coop.getDismountButtons())
+			Coop.stopRide(true)
+		return
+	}
+	Coop.ride.grace = 0
+
+	if (!Coop.isMount(id, true))
+	{
+		// They stopped / landed
+		bool ledge = (u8[data + 0x15] & PRESENCE_RIDE_LEDGE) != 0
+		Coop.stopRide(false)
+		if (ledge)
+		{
+			// Knuckles pulls himself up: hop up onto the ledge with him
+			objA1.velocity.y = -0x600
+			objA1.velocity.x = (u8[data + 0x0c] & PRESENCE_FLAG_FACING_LEFT) ? -0x180 : 0x180
+			Coop.setRolling()
+			playSound(SFX_JUMP)
+		}
+		return
+	}
+	u8 offButtons = Coop.getDismountButtons()
+	u8 mountPose = (u8[data + 0x15] & PRESENCE_RIDE_POSE) >> 4
+	if (Coop.canFlameBoost() && (mountPose == RIDE_POSE_STAND || mountPose == RIDE_POSE_LIFT) && (Coop.getClaimedButtons() & CONTROL_B) == 0)
+	{
+		// Blaze: B (held) boosts them instead
+		offButtons &= ~CONTROL_B
+		Coop.ride.flameHeld = (control.pad1.state & CONTROL_B) != 0
+	}
+	else if (mountPose == RIDE_POSE_STAND)
+	{
+		// On Fat Amy: B does something else (see RIDE_ACTION_*)
+		offButtons &= ~CONTROL_B
+		if ((control.pad1.pressed & CONTROL_B) && (Coop.getClaimedButtons() & CONTROL_B) == 0)
+		{
+			if (Coop.rideAction(id, data))
+				return
+		}
+	}
+	if (control.pad1.pressed & offButtons)
+	{
+		Coop.stopRide(true)
+		return
+	}
+
+	// Stay with them, at the same spot they're drawn at
+	u8 flags = u8[data + 0x15]
+	u8 pose = (flags & PRESENCE_RIDE_POSE) >> 4
+	if (Coop.ride.powerTimer > 0)
+		pose = RIDE_POSE_JUMP		// Power ball: curled up
+	bool mountLeft = (u8[data + 0x0c] & PRESENCE_FLAG_FACING_LEFT) != 0
+	Coop.getRideSpot(flags, s8[data + 0x16], u16[data + 0x04], u16[data + 0x06], mountLeft)
+	objA1.position.x.u16 = Coop.ride.spotX
+	objA1.position.y.u16 = Coop.ride.spotY
+	objA1.velocity.x = s16[data + 0x18]
+	objA1.velocity.y = s16[data + 0x1a]
+
+	// Pose (the game's own animations, from state and speed)
+	s16 speed = s16[data + 0x18]
+	objA1.flags2a &= ~(char.flag.IN_AIR | char.flag.ROLLING | char.flag.PUSHING | char.flag.FACING_LEFT)
+	bool facingLeft = mountLeft
+	if (pose == RIDE_POSE_WIN || objA1.state == char.state.WIN_POSE)
+	{
+		// Victory pose with them (or our own game started ours): standing on top, not running in place
+		objA1.state = char.state.WIN_POSE
+		objA1.groundspeed = 0
+	}
+	else if (pose == RIDE_POSE_STAND)
+	{
+		// Standing, or running along when they move
+		objA1.state = char.state.RUNNING
+		objA1.groundspeed = speed
+		if (speed != 0)
+			facingLeft = (speed < 0)
+	}
+	else
+	{
+		objA1.flags2a |= char.flag.IN_AIR
+		objA1.groundspeed = 0
+		if (pose == RIDE_POSE_LIFT)
+		{
+			objA1.state = char.state.GRABBED		// The lifted pose, held still
+		}
+		else if (pose == RIDE_POSE_CLIMB || pose == RIDE_POSE_HANG)
+		{
+			objA1.state = char.state.PULLEY
+		}
+		else
+		{
+			objA1.state = char.state.ROLLING
+			objA1.flags2a |= char.flag.ROLLING
+			objA1.groundspeed = 0x600		// Spinning speed of the animation
+		}
+	}
+	if (facingLeft)
+		objA1.flags2a |= char.flag.FACING_LEFT
+	if (pose != Coop.ride.lastPose)
+	{
+		// New pose: start its animation from the beginning
+		u8[A1 + 0x21] = 0xff
+		Coop.ride.lastPose = pose
+	}
+
+	// (Bowling through enemies with them: see Character.CheckCollisionsWithDynamicObjects below)
+}
+
+
+function void Coop.setRolling()
+{
+	objA1.hitbox_extends.x = char.hitbox.x.ROLLING
+	objA1.hitbox_extends.y = char.hitbox.y.ROLLING
+	objA1.state = char.state.ROLLING
+	objA1.flags2a |= char.flag.ROLLING
+	u8[A1 + 0x40] = 1
+}
+
+
+function void Coop.stopRide(bool withJump)
+{
+	A1 = 0xffffb000
+	Coop.ride.on = 0xff
+	Coop.ride.timeout = 30
+	Coop.ride.grace = 0
+	u8[A1 + 0x2e] &= ~control_flag.DISABLE_UPDATE
+	if (Coop.ride.invinc && u8[A1 + 0x35] == 0)
+		u8[A1 + 0x2b] &= ~char.bonus.INVINCIBLE
+	Coop.ride.invinc = false
+
+	objA1.flags2a |= char.flag.IN_AIR
+	objA1.flags2a &= ~char.flag.CONTROL_LOCK
+	if (objA1.state == char.state.GRABBED || objA1.state == char.state.PULLEY)
+		objA1.state = char.state.ROLLING		// Not stuck in a riding pose
+	if (withJump)
+	{
+		objA1.velocity.y = -0x680
+		Coop.setRolling()
+		playSound(SFX_JUMP)
+	}
+}
+
+
+// Drawing someone who rides on us: right where they ride on our character (their own position comes with network delay)
+//  -> Coop.ride.spotX / spotY
+function bool Coop.getRiderDrawPosition(u32 data)
+{
+	if ((u8[data + 0x15] & PRESENCE_RIDE_RIDING) == 0 || u8[data + 0x17] != Net.getLocalPlayerId())
+		return false
+	u8 flags = Coop.getOwnMountFlags()
+	if ((flags & PRESENCE_RIDE_KEEP) == 0)
+		return false
+	Coop.getRideSpot(flags, Coop.getRideTop(), u16[0xffffb000 + 0x10], u16[0xffffb000 + 0x14], (u8[0xffffb000 + 0x2a] & char.flag.FACING_LEFT) != 0)
+	return true
+}
+
+
+// While riding, solid objects (platforms, walls, crushers, spikes, ...) ignore us: we go wherever the one below goes,
+// and otherwise any low ceiling or platform they pass under squashes us
+//  -> Same as the game does for characters with the "no interaction" flag
+//# address-hook(0x01dffe)
+function void fn01dffe()
+{
+	if (A1 == 0xffffb000 && Coop.ride.on != 0xff)
+	{
+		fn01e0a2()
+		return
+	}
+	base.fn01dffe()
+}
+
+
+//-------------------------------------------------------------------------------
+// Monitors opened while being ridden: the riders get them too
+//-------------------------------------------------------------------------------
+
+// Message MSG_MONITOR:
+//  +0x00  u8   MSG_MONITOR
+//  +0x01  u8   monitor type (as in the monitor's subtype)
+//  +0x02  u16  zone_act
+//  +0x04  u16  respawn table entry of the monitor (0 if it has none)
+//  +0x06  u16  x position
+//  +0x08  u16  y position
+
+//# address-hook(0x01d716) end(0x01d7b6)
+function void MonitorIntact.Opening()
+{
+	bool byUs = (objA0.monitor.character_address == 0xb000)
+	u16 entry = objA0.respawn_entry
+	u8 type = objA0.subtype2c
+	u16 px = objA0.position.x.u16
+	u16 py = objA0.position.y.u16
+
+	base.MonitorIntact.Opening()
+
+	if (byUs && Coop.ride.riders > 0 && Net.isOnline() && global.stage_type == 0)
+	{
+		u32 msg = COOP_MEM_SEND
+		u8[msg + 0] = MSG_MONITOR
+		u8[msg + 1] = type
+		u16[msg + 2] = global.zone_act
+		u16[msg + 4] = entry
+		u16[msg + 6] = px
+		u16[msg + 8] = py
+		Net.send(NET_TARGET_ALL, msg, 10, true)
+	}
+}
+
+function void Coop.onMonitorMessage(u8 sender, u16 size)
+{
+	u32 msg = COOP_MEM_RECV
+	if (size < 10 || Coop.ride.on != sender || !Coop.isInLevel() || global.stage_type != 0 || u16[msg + 2] != global.zone_act)
+		return		// Only for those riding on them
+
+	u16 entry = u16[msg + 4]
+	if (entry >= 0xeb00 && entry < 0xee00 && (u8[0xffff0000 + entry] & 0x01))
+		return		// Already open here
+
+	// Our copy of that monitor: open it for us (its own update does the rest next frame, like when we hit it)
+	for (u32 address = 0xffffb128; address < 0xffffcfcb; address += 0x4a)
+	{
+		if (u32[address] != addressof(MonitorIntact.BaseUpdate) || u8[address + 0x05] != 0x02)
+			continue
+		bool match = (entry != 0) ? (u16[address + 0x48] == entry) : (abs(s16(u16[address + 0x10] - u16[msg + 6])) < 4 && abs(s16(u16[address + 0x14] - u16[msg + 8])) < 4)
+		if (match)
+		{
+			u32 backupA0 = A0
+			A0 = address
+			objA0.monitor.character_address = 0xb000
+			objA0.base_state = 0x04
+			A0 = backupA0
+			return
+		}
+	}
+
+	// Not there (not loaded yet, or out of sync): just the effect
+	u32 backupA0 = A0
+	u32 backupA1 = A1
+	A0 = 0xffffb000
+	if (allocDynamicObjectStd())
+	{
+		objA1.update_address = addressof(ItemEffect.BaseUpdate)
+		objA1.position.x.u16 = u16[0xffffb000 + 0x10]
+		objA1.position.y.u16 = u16[0xffffb000 + 0x14] - 0x20
+		objA1.render_flags = render_flag.WORLD
+		objA1.state = u8[msg + 1]
+		u8[A1 + 0x2a] = 0
+		objA1.monitor.character_address = 0xb000
+		playSound(SFX_POP)
+	}
+	if (entry >= 0xeb00 && entry < 0xee00)
+		u8[0xffff0000 + entry] |= 0x01		// Stays open
+	A0 = backupA0
+	A1 = backupA1
+}
+
+
+// While riding, we bowl through enemies with the one below: invincible just for our touches with objects.
+// (Only for that moment, not as a lasting flag: shields aren't drawn while you're invincible, so a shield
+// picked up while riding would stay hidden until getting off.)
+//# address-hook(0x00fe8e) end(0x00ff04)
+function void Character.CheckCollisionsWithDynamicObjects()
+{
+	if (A0 == 0xffffb000 && Coop.ride.on != 0xff && (u8[0xffffb000 + 0x2b] & char.bonus.INVINCIBLE) == 0)
+	{
+		u8[0xffffb000 + 0x2b] |= char.bonus.INVINCIBLE
+		base.Character.CheckCollisionsWithDynamicObjects()
+		u8[0xffffb000 + 0x2b] &= ~char.bonus.INVINCIBLE
+		return
+	}
+	base.Character.CheckCollisionsWithDynamicObjects()
+}
+
+
+//-------------------------------------------------------------------------------
+// B on Fat Amy
+//-------------------------------------------------------------------------------
+
+// Message MSG_RIDE_ACTION:
+//  +0x00  u8   MSG_RIDE_ACTION
+//  +0x01  u8   action (RIDE_ACTION_*)
+
+// As the rider: returns true if the ride ended
+function bool Coop.rideAction(u8 id, u32 data)
+{
+	u8 character = u8[0xffffb000 + 0x38]
+	u8 action = RIDE_ACTION_BOOST
+	if (character == CHARACTER_TAILS)
+	{
+		action = RIDE_ACTION_SWAP
+	}
+	else if (character == CHARACTER_KNUCKLES)
+	{
+		if (Coop.ride.powerCooldown != 0)
+			return false
+		action = RIDE_ACTION_POWER
+		Coop.ride.powerCooldown = RIDE_POWER_COOLDOWN
+		Coop.startPower()		// Curled up and invincible ourselves
+	}
+	else
+	{
+		if (Coop.ride.boostCooldown != 0)
+			return false
+		Coop.ride.boostCooldown = RIDE_BOOST_COOLDOWN
+	}
+
+	u32 msg = COOP_MEM_SEND
+	u8[msg + 0] = MSG_RIDE_ACTION
+	u8[msg + 1] = action
+	Net.send(id, msg, 2, true)
+
+	if (action == RIDE_ACTION_SWAP)
+	{
+		// Get off and take off flying right above her: she grabs on as soon as she sees us flying
+		Coop.stopRide(false)
+		u32 backupA0 = A0
+		A0 = 0xffffb000
+		A1 = 0xffffb000
+		objA1.position.x.u16 = u16[data + 0x04]
+		objA1.position.y.u16 = u16[data + 0x06] + (global.inv_gravity ? 0x1c : -0x1c)
+		objA1.velocity.x = s16[data + 0x18]
+		objA1.velocity.y = min(s16[data + 0x1a], -0x400)		// Upwards, so we don't touch down right away (that ends the carrying)
+		if (global.inv_gravity)
+			objA1.velocity.y = -objA1.velocity.y
+		objA1.flags2a |= char.flag.IN_AIR
+		u8[A1 + 0x40] = 1
+		TailsStartFlight()
+		A0 = backupA0
+		A1 = 0xffffb000
+		return true
+	}
+	return false
+}
+
+// As the one ridden
+function void Coop.onRideActionMessage(u8 sender, u16 size)
+{
+	u32 msg = COOP_MEM_RECV
+	if (size < 2 || !Coop.isInLevel() || global.stage_type != 0)
+		return
+	u32 data = Coop.getPlayerBlock(sender) + 0x10
+	if ((u8[data + 0x15] & PRESENCE_RIDE_RIDING) == 0 || u8[data + 0x17] != Net.getLocalPlayerId())
+	{
+		if (u8[msg + 1] != RIDE_ACTION_SWAP)		// (for the swap, they've just got off)
+			return
+	}
+
+	A1 = 0xffffb000
+	if (u8[A1 + 0x05] != base_state.NORMAL)
+		return
+	u8 action = u8[msg + 1]
+	s16 dir = (objA1.flags2a & char.flag.FACING_LEFT) ? -1 : 1
+
+	if (action == RIDE_ACTION_BOOST)
+	{
+		// A huge shove forward
+		if (objA1.flags2a & char.flag.IN_AIR)
+		{
+			objA1.velocity.x = RIDE_BOOST_SPEED * dir
+		}
+		else
+		{
+			objA1.groundspeed = RIDE_BOOST_SPEED * dir
+			objA1.velocity.x = RIDE_BOOST_SPEED * dir
+		}
+		playSound(0xb6)		// Spindash release
+	#if STANDALONE
+		Input.setControllerRumbleByAddress(0xffffb000, 0.4f, 0.6f, 200)
+	#endif
+	}
+	else if (action == RIDE_ACTION_SWAP)
+	{
+		Coop.ride.swapFrom = sender
+		Coop.ride.swapTimer = 30
+
+		// A hop up first: being carried ends as soon as you're on the ground
+		if ((objA1.flags2a & char.flag.IN_AIR) == 0)
+		{
+			objA1.velocity.y = global.inv_gravity ? 0x400 : -0x400
+			objA1.flags2a |= char.flag.IN_AIR
+			objA1.flags2a &= ~char.flag.ON_OBJECT
+		}
+	}
+	else if (action == RIDE_ACTION_POWER)
+	{
+		// Invincible, and a higher top speed (speed shoes, without their music) for the same time
+		Coop.startPower()
+		u8[A1 + 0x2b] |= char.bonus.SPEED_UP
+		u8[A1 + 0x36] = RIDE_POWER_TIME / 8		// Counts down every 8 frames
+		u32 backupA0 = A0
+		A0 = 0xffffb000
+		setSpeedCapProperties(addressof(global.move.speedcap))
+		A0 = backupA0
+		playSound(0xb6)		// Spindash release
+	#if STANDALONE
+		Input.setControllerRumbleByAddress(0xffffb000, 0.6f, 0.8f, 300)
+	#endif
+	}
+}
+
+
+//-------------------------------------------------------------------------------
+// Power ball (Knuckles' B on Fat Amy)
+//-------------------------------------------------------------------------------
+
+// Invincible (with the stars) for RIDE_POWER_TIME frames, no invincibility music: the flag without the game's own
+// countdown, which we take off ourselves (the game's would also restart the level music)
+function void Coop.startPower()
+{
+	A1 = 0xffffb000
+	Coop.ride.powerTimer = RIDE_POWER_TIME
+	if ((u8[A1 + 0x2b] & char.bonus.INVINCIBLE) == 0 || u8[A1 + 0x35] == 0)
+	{
+		u8[A1 + 0x2b] |= char.bonus.INVINCIBLE
+		if (super.active == 0)
+		{
+			u32[0xffffcd7c] = addressof(Invincibility.Init)		// Invincibility stars
+			u16[0xffffcd7c + 0x42] = 0xb000
+		}
+	}
+}
+
+function void Coop.updatePower()
+{
+	if (Coop.ride.powerTimer == 0 || global.game.paused != 0)
+		return
+	--Coop.ride.powerTimer
+	if (Coop.ride.powerTimer == 0)
+	{
+		A1 = 0xffffb000
+		// (Unless an invincibility monitor took over meanwhile: that one runs out by itself)
+		if (u8[A1 + 0x35] == 0 && super.active == 0)
+		{
+			u8[A1 + 0x2b] &= ~char.bonus.INVINCIBLE
+			u8[A1 + 0x34] = max(u8[A1 + 0x34], 60)		// Half a second of blinking, as after invincibility
+		}
+	}
+}
+
+
+//-------------------------------------------------------------------------------
+// Rings: riders collect the rings their mount runs through
+//-------------------------------------------------------------------------------
+
+// Every game has its own rings, so as a rider we collect ours ourselves: while riding, our ring pickup area reaches
+// down over the one below us (the rider sits on top of them, and would miss most rings otherwise).
+// (Before 0.11.8 the mount sent its ring count instead, which left our own rings lying there to be collected again.)
+//# address-hook(0x00ea20) end(0x00eae4)
+function void SonicUpdateRingCollection()
+{
+	if (A0 != 0xffffb000 || Coop.ride.on == 0xff)
+	{
+		base.SonicUpdateRingCollection()
+		return
+	}
+
+	u32 data = Coop.getPlayerBlock(Coop.ride.on) + 0x10
+	u16 mountX = u16[data + 0x04]
+	u16 mountY = u16[data + 0x06]
+	u16 ownX = char.position.x.u16
+	u16 ownY = char.position.y.u16
+	u8 ownHitboxY = char.hitbox_extends.y
+
+	// One box from our top to their bottom (their own height: about the same as ours)
+	s16 top = min(s16(ownY) - s16(ownHitboxY), s16(mountY) - 0x13)
+	s16 bottom = max(s16(ownY) + s16(ownHitboxY), s16(mountY) + 0x13)
+	char.position.x.u16 = mountX
+	char.position.y.u16 = u16((top + bottom) / 2)
+	char.hitbox_extends.y = u8(min((bottom - top) / 2 + 3, 0x60))
+	base.SonicUpdateRingCollection()
+	char.position.x.u16 = ownX
+	char.position.y.u16 = ownY
+	char.hitbox_extends.y = ownHitboxY
+}
+
+// (Old versions send MSG_RINGS; nothing to do with it any more)
+function void Coop.onRingsMessage(u8 sender, u16 size)
+{
+}
+
+
+//-------------------------------------------------------------------------------
+// Flame boost (Blaze riding on Knuckles or Amy XL's ball)
+//-------------------------------------------------------------------------------
+
+function bool Coop.canFlameBoost()
+{
+	return System.getGlobalVariableValueByName("Ride.flameBoost") != 0
+}
+
+// As the mount: is one of our riders boosting us? Then go fast (gliding: faster glide; ball: rolling at boost speed)
+function void Coop.updateFlameBoost()
+{
+	bool boosted = false
+	u8 own = Net.getLocalPlayerId()
+	A1 = 0xffffb000
+	u8 ownFlags = Coop.getOwnMountFlags()
+	u8 ownPose = (ownFlags & PRESENCE_RIDE_POSE) >> 4
+	bool gliding = (u8[A1 + 0x38] == CHARACTER_KNUCKLES && u8[A1 + 0x2f] == 1)
+	bool ball = (ownFlags & PRESENCE_RIDE_MOUNT) && ownPose == RIDE_POSE_STAND
+	if (Coop.ride.riders > 0 && (gliding || ball) && Coop.ride.on == 0xff)
+	{
+		for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+		{
+			if (id == own || !Net.isPlayerConnected(id))
+				continue
+			u32 block = Coop.getPlayerBlock(id)
+			if (u8[block] == 0 || u16[block + 2] > 10)
+				continue
+			u32 data = block + 0x10
+			u8 f = u8[data + 0x15]
+			if ((f & PRESENCE_RIDE_RIDING) && (f & PRESENCE_RIDE_FLAME) && u8[data + 0x17] == own)
+				boosted = true
+		}
+	}
+	Coop.ride.flameBoosted = boosted
+	if (!boosted)
+	{
+		Coop.ride.flameWas = false
+		return
+	}
+
+	if (!Coop.ride.flameWas)
+	{
+		Coop.ride.flameWas = true
+		playSound(0x4e)
+		camera.hyper_knux_shake = 0x0114
+	}
+
+	if (gliding)
+	{
+		// Glide speed (Knuckles' glide uses groundspeed as its speed, the direction comes from the glide angle)
+		u16 speed = u16(objA1.groundspeed)
+		speed = (speed < 0x0c00) ? 0x0c00 : min(speed + 0x20, 0x1800)
+		objA1.groundspeed = s16(speed)
+	}
+	else
+	{
+		s16 dir = (objA1.flags2a & char.flag.FACING_LEFT) ? -1 : 1
+		if (objA1.flags2a & char.flag.IN_AIR)
+		{
+			objA1.velocity.x = dir * max(0x0b00, abs(objA1.velocity.x))
+		}
+		else
+		{
+			s16 speed = max(0x0b00, abs(objA1.groundspeed))
+			objA1.groundspeed = dir * speed
+			objA1.velocity.x = dir * speed
+		}
+	}
+}
+
+// The flame aura (the Blaze mod's sprites; nothing is drawn without them)
+function void Coop.drawFlameAura(s32 px, s32 py, bool facingLeft)
+{
+	u64 key = stringformat("blaze_boost_%d", (global.framecounter / 2) % 4)
+	if (!Renderer.hasCustomSprite(key))
+		return
+	Renderer.drawCustomSprite(key, px, py, 0x10, facingLeft ? SPRITE_FLAG_FLIP_X : 0, 0xa000, 0, 150)
+}
+
+// Fire doesn't hurt while boosted, like with a fire shield
+//# address-hook(0x01021e) end(0x010288)
+function void Character.OnThreatCollision()
+{
+	if (A0 == 0xffffb000 && (Coop.ride.flameBoosted || Coop.ride.flameHeld) && (u8[A1 + 0x2b] & char.bonus.SHIELD_FIRE))
+	{
+		D0 = 0xffffffff
+		return
+	}
+	base.Character.OnThreatCollision()
+}

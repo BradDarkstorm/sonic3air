@@ -32,15 +32,24 @@ This is **phase 1** (the foundation). See "Roadmap" for what comes next.
 
 ### 3. Play
 - Everyone starts a game (any save slot or no save, any character).
-- Joining players get moved to the host's stage automatically, and follow when the host moves on to the next act or zone.
-- If you finish act 1 before the host, you stay in act 2; you won't get pulled back. You can't run ahead into a new zone, though.
+- Joining players get moved to the host's stage automatically.
+- After that, progress only moves forward: **whoever finishes an act first moves everyone on** to the next one. The host follows them, everyone else follows the host. Nobody gets pulled back to an earlier act.
 - **Badniks:** when anyone destroys a badnik, it's gone for everyone, wherever they are. If it's on your screen, it explodes. It also stays gone after you die or restart. Players who join mid-act get the list from the host. Kills are matched by the badnik's entry in the level layout, so they carry over between Sonic's and Knuckles' versions of a stage where those share the badnik.
-- **Teleport:** pause, then press **left/right** to pick a player in your stage ("TELEPORT TO: name"), and choose **Continue**. It works like a restart at a checkpoint placed where they are, so the level loads properly around you. You keep your rings and time; a shield is lost.
+- **Teleport:** pause, then press **left/right** to pick a player in your stage ("TELEPORT TO: name"), and choose **Continue**. It works like a restart at a checkpoint, so the level loads properly around you, and you keep your rings, time and shield.
+  - Normally you land right where they are.
+  - If they're in a boss fight, an auto-scrolling part, or anywhere the camera is locked, you land at **their last starpost** instead, exactly as if you'd touched it, and run the rest of the way. Landing in the middle of scripted events can break them, while starposts are what the game is built to restore from.
+  - Mod setting *Teleport To: Their Starpost* always uses their last starpost, the safest choice.
+- **Bonus stages:** you come back from a bonus stage with your shield, whether you had it before or got it in there.
+- Players in a special or bonus stage count as "away": they're not shown, can't be teleported to, and the boss waits for them.
 - **Bosses:** boss health is shared. Every hit anyone lands counts on everyone's boss, which flashes and reacts as if you'd hit it, and it's defeated for everyone together. If you get there late, your boss already has the damage others did.
-- **Dying at a boss:** if a teammate in your stage is still alive, you **spectate** instead of restarting. Once the boss is beaten, you're brought back next to a teammate. If everyone dies, everyone restarts as usual and the boss starts over at full health.
+- **Dying at a boss:** if a teammate in your stage is still alive, you **spectate** instead of restarting, and the fight keeps going on your screen. Once the boss is beaten, you're brought back next to a teammate. If everyone dies, everyone restarts as usual and the boss starts over at full health.
 - **Getting to the boss (the host's settings count for everyone):**
-  - *Move Everyone to the Boss* (default on): when someone reaches a boss, everyone else in the stage is teleported there.
-  - *Wait for Everyone at the Boss* (default off): the game holds at the boss with "WAITING FOR EVERYONE..." until all players are there. Press Start to go ahead anyway; it also gives up after a minute.
+  - *Boss: Move Everyone There* (default on): when someone reaches a boss, everyone else in the stage is teleported there.
+  - *Boss: Wait for Everyone* (default off): the game holds at the boss with "WAITING FOR EVERYONE..." until all players are there. Press Start to go ahead anyway; it also gives up after a minute.
+  - *Boss: Extra HP per Player* (default off, host decides): each boss takes this many extra hits (0–8) for every player beyond the first, e.g. +2 with 4 players = 6 extra hits.
+  - *Next Act: Others Follow After* (default 20 seconds, host decides): when someone reaches the next act first, everyone else gets this long to get there by themselves (a countdown shows at the top) before they are moved.
+- **Special stages:** when someone jumps into a giant ring, everyone else in the stage comes along, unless they're in a boss fight. Each player plays their own Blue Spheres stage, and comes back to where they were standing. When you're done, the results screen shows "WAITING FOR OTHERS..." until everyone has finished (2 minutes at most). **If anyone wins, everyone gets the emerald**, including players who stayed behind. A giant ring someone used is gone for everyone in that act, including the 50-ring bonus rings once you have all the emeralds.
+- **Tails carrying:** when another player is flying as Tails, they pick you up when you're just below them, whether you jump up to them or are standing on the ground, just like a player-controlled sidekick Tails. Hold down to avoid being picked up. Press jump to let go (hold a direction to jump off sideways). Getting hurt, or Tails landing or stopping flying, drops you. You still collect rings and hit badniks while hanging on. Your own game does the carrying, using Tails' position and speed, so it isn't affected by lag on your side. Tails may look a little ahead of where they are on their own screen when the connection is slow.
 - Mod settings (Options → Mods → Online Co-op): player names, off-screen markers, solid or see-through players, and the two boss options.
 - **Keep Online Co-op at the top of your active mods list**, so it runs around other mods' changes. Some character mods (like Amy Galore) replace game functions the co-op mod hooks into.
 
@@ -48,10 +57,16 @@ This is **phase 1** (the foundation). See "Roadmap" for what comes next.
 Each game records the exact sprites it draws for its own character, plus that character's colours, and sends them to everyone. Other games redraw exactly those sprites. This works with any character mod, however it's built internally.
 - If **you have the same character mod installed** (it doesn't need to be the character you're playing), you see that player's modded character with their colours.
 - If you **don't** have it, you see the original character in its original colours.
-- Up to 3 other players get their own colours (spare palette lines 10–15). With more players, the extra ones use your game's colours for their character.
+- Every other player (up to 7) gets their own colours, in palette lines 16–29, which the game only uses in Blue Spheres, so lines 10–15 stay free for character mods.
 
 ### Version check
 Everyone needs the same co-op mod version. If versions differ, the host turns the joining player away and their screen says why.
+
+### Matching the host's mods
+The game connects as soon as it reaches the main menu. A joining player whose active mods differ from the host's gets the host's list switched on automatically, in the host's order, while still in the main menu, before pressing **Normal Game**. Mods the host doesn't use are switched off. It's saved, so it stays that way after a restart.
+- Only mods you have installed can be switched on. Any of the host's mods you're missing are named at the top of the screen ("you don't have: ..."): get those from the host.
+- If you're already playing when you connect, the top of the screen says so; go back to the main menu and it switches there.
+- After updating to a new version of this co-op build, the first start may say "Failed to load 'scripts.bin'". Press OK (or delete `saves/scripts.bin`); the game rebuilds it.
 
 ---
 
@@ -108,8 +123,8 @@ Player 0 is always the host. The host passes messages between joining players au
 | 3 | Boss health shared; the host keeps the real hit count | **Done (needs in-game testing)** |
 | 3 | Dying during a boss fight: watch the others until the boss is beaten | **Done (needs in-game testing)** |
 | 3 | Options: pull everyone to the boss when one player arrives, or wait for everyone before it starts | **Done (needs in-game testing)** |
-| 4 | Special stages: everyone enters together; a waiting screen until all finish; the emerald counts if **anyone** wins | Planned |
-| 5 | Tails can carry other players | Planned |
+| 4 | Special stages: everyone enters together; a waiting screen until all finish; the emerald counts if **anyone** wins | **Done (needs in-game testing)** |
+| 5 | Tails can carry other players | **Done (needs in-game testing)** |
 
 ## Testing status
 - **Networking:** tested over real UDP with 3 players: joining, player list, messages to everyone or to one player, the host passing messages along, version mismatch rejection, and players leaving. All passed.

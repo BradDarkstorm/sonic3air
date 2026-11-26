@@ -7,27 +7,71 @@
 //    Left / right picks a player (the pause menu itself only uses up / down). Choosing "Continue" goes there.
 //  - The jump uses the game's own "restart at checkpoint" with a temporary checkpoint at the other player's spot,
 //    so the level gets loaded and drawn properly around the new position. Rings and time are kept.
+//  - Before jumping, we ask the target player for their state. Then:
+//     - Normally, we land right at their position (with their checkpoint number, camera and water).
+//     - If they're in a boss fight, an auto-scrolling part or anywhere the camera is locked, landing in the middle
+//       of it can break the level's scripted events. So we land at their last starpost instead -- exactly as if we
+//       had touched it ourselves, which the game is made for -- and run the rest of the way.
 
 global u8   Coop.tp.target			// Player ID to teleport to, or 0xff for none
 global bool Coop.tp.wasPaused
 global bool Coop.tp.pendingRestore
+global bool Coop.tp.restartSeen		// The restart for the teleport has started (only then are rings and shield to be put back)
+global u8   Coop.tp.restoreWait
 global u16  Coop.tp.savedRings
 global u32  Coop.tp.savedTime
 global u8   Coop.tp.savedLivesGranted
+global u8   Coop.tp.savedShield		// Shield flags (char.bonus_effect) to give back after the teleport
+global u8   Coop.tp.awaiting = 0xff		// Player we asked for their level state, or 0xff
+global u16  Coop.tp.awaitTimer
 
 constant string COOP_TP_FONT = "oxyfont_small:gradient:outline(0x000000ff,1,false):shadow(1,1,0.5f,0.8f)"
 
 
 function void Coop.teleportUpdate()
 {
-	// After a teleport: put back rings and time once the level is running again
-	if (Coop.tp.pendingRestore && Coop.isInLevel())
+	// After a teleport: put back rings, time and shield once the level has been reloaded and is running again
+	//  -> The reload resets them, so this has to wait for it to happen first (it starts a frame or so after the teleport)
+	if (Coop.tp.pendingRestore)
 	{
-		Coop.tp.pendingRestore = false
-		ring_counter = Coop.tp.savedRings
-		hud.dirty.rings = 0x80
-		timer.alldata = Coop.tp.savedTime
-		extra_lives_granted = Coop.tp.savedLivesGranted
+		if (level.restart != 0 || global.level_started <= 0)
+		{
+			Coop.tp.restartSeen = true
+			Coop.tp.restoreWait = 0
+		}
+		else if (Coop.tp.restartSeen && Coop.isInLevel())
+		{
+			++Coop.tp.restoreWait
+			if (Coop.tp.restoreWait >= 2)
+			{
+				Coop.tp.pendingRestore = false
+				ring_counter = Coop.tp.savedRings
+				hud.dirty.rings = 0x80
+				timer.alldata = Coop.tp.savedTime
+				extra_lives_granted = Coop.tp.savedLivesGranted
+				Coop.tp.restoreShield()
+			}
+		}
+		else if (!Coop.tp.restartSeen)
+		{
+			// The restart never came (shouldn't happen): don't keep this around for some later restart
+			++Coop.tp.restoreWait
+			if (Coop.tp.restoreWait > 60)
+				Coop.tp.pendingRestore = false
+		}
+	}
+
+	// Waiting for the target's level state? Fall back to a simple teleport if it doesn't come
+	if (Coop.tp.awaiting != 0xff)
+	{
+		++Coop.tp.awaitTimer
+		if (Coop.tp.awaitTimer > 90)
+		{
+			u8 target = Coop.tp.awaiting
+			Coop.tp.awaiting = 0xff
+			if (Coop.canTeleportTo(target) && Coop.isInLevel() && level.restart == 0)
+				Coop.teleportTo(target)
+		}
 	}
 
 	bool paused = global.game.paused && global.game_mode == 0x0c && global.stage_type == 0 && !competition_mode.active
@@ -102,7 +146,7 @@ function bool Coop.canTeleportTo(u8 id)
 		return false		// No recent data
 
 	u32 data = block + 0x10
-	if (u16[data + 0x02] != global.zone_act.apparent)
+	if (u16[data + 0x02] != global.zone_act.apparent || (u8[data + 0x0f] & PRESENCE_FLAG2_AWAY))
 		return false
 
 	// Both need to be on the same side of a seamless act transition (same actual level layout)
@@ -128,29 +172,114 @@ function void Standalone.onResumeAfterPause()
 	if (!Coop.canTeleportTo(target))
 		return
 
-	Coop.teleportTo(target)
+	Coop.requestTeleport(target)
+}
+
+
+// Asks a player for their level state; the actual teleport happens when the answer comes
+function void Coop.requestTeleport(u8 target)
+{
+	if (Coop.tp.awaiting != 0xff)
+		return
+	Coop.tp.awaiting = target
+	Coop.tp.awaitTimer = 0
+
+	u32 msg = COOP_MEM_SEND
+	u8[msg + 0] = MSG_TP_REQUEST
+	u8[msg + 1] = 0
+	u16[msg + 2] = global.zone_act.apparent
+	Net.send(target, msg, 4, true)
+}
+
+
+// Someone wants to teleport to us: send them our state
+function void Coop.onTeleportRequestMessage(u8 sender, u16 size)
+{
+	if (size < 4 || !Coop.isInLevel() || global.stage_type != 0 || u16[COOP_MEM_RECV + 2] != global.zone_act.apparent)
+		return
+
+	A0 = 0xffffb000
+	u32 msg = COOP_MEM_SEND3
+	zeroMemory(msg, 0x40)
+	u8[msg + 0x00]  = MSG_TP_STATE
+	u8[msg + 0x01]  = checkpoint.number
+	u16[msg + 0x02] = global.zone_act.apparent
+	u16[msg + 0x04] = char.position.x.u16
+	u16[msg + 0x06] = char.position.y.u16
+	u16[msg + 0x08] = u16[0xffffb046]
+	u16[msg + 0x0a] = char.sprite_attributes
+	u16[msg + 0x0c] = camera.position.x.u16
+	u16[msg + 0x0e] = camera.position.y.u16
+
+	// Is this a spot where landing in the middle of things is risky?
+	u8 flags = 0
+	if (Coop.isInBossFight())
+		flags |= 0x01
+	if (player1.camera_lock != 0 || level.special_scrolling != 0)
+		flags |= 0x02
+	u8[msg + 0x11]  = flags
+
+	u16[msg + 0x12] = move_area.bottom.current
+	u16[msg + 0x14] = water.height.next
+	u8[msg + 0x16]  = water.fullscreen
+	u16[msg + 0x18] = checkpoint.zone_act.apparent
+
+	// Our last starpost: the whole checkpoint block (0xfffffe2a .. 0xfffffe47)
+	copyMemory(msg + 0x20, 0xfffffe2a, 0x1e)
+	Net.send(sender, msg, 0x40, true)
+}
+
+
+function void Coop.onTeleportStateMessage(u8 sender, u16 size)
+{
+	if (size < 0x40 || sender != Coop.tp.awaiting)
+		return
+	Coop.tp.awaiting = 0xff
+
+	u32 data = COOP_MEM_RECV
+	if (!Coop.isInLevel() || global.stage_type != 0 || level.restart != 0 || u16[data + 0x02] != global.zone_act.apparent)
+		return
+
+	bool risky = (u8[data + 0x11] != 0)
+	bool useStarpost = (risky || Coop.setting.teleportMode == 1) && u8[data + 0x20] != 0		// +0x20 = their checkpoint.number
+	if (useStarpost)
+	{
+		// Land at their last starpost, as if we had touched it ourselves
+		Coop.tp.saveState()
+
+		copyMemory(0xfffffe2a, data + 0x20, 0x1e)
+		checkpoint.zone_act.apparent = u16[data + 0x18]
+		restartAtCheckpoint()
+		return
+	}
+
+	// Land right at their position
+	Coop.teleportToPosition(u16[data + 0x04], u16[data + 0x06], u16[data + 0x08], u16[data + 0x0a], u8[data + 0x01])
+	checkpoint.camera.x = u16[data + 0x0c]
+	checkpoint.camera.y = u16[data + 0x0e]
+	checkpoint.move_area.bottom = u16[data + 0x12]
+	checkpoint.water.height = u16[data + 0x14]
+	checkpoint.water.fullscreen = u8[data + 0x16]
 }
 
 
 function void Coop.teleportTo(u8 id)
 {
 	u32 data = Coop.getPlayerBlock(id) + 0x10
-	Coop.teleportToPosition(u16[data + 0x04], u16[data + 0x06], u16[data + 0x10], u16[data + 0x12])
+	Coop.teleportToPosition(u16[data + 0x04], u16[data + 0x06], u16[data + 0x10], u16[data + 0x12], u8[data + 0x14])
 }
 
 
-function void Coop.teleportToPosition(u16 targetX, u16 targetY, u16 layerFlags, u16 spriteAttr)
+// "checkpointNumber" is the target player's: levels decide from it how far their events got when restarting
+// (e.g. whether AIZ 2's bombing run is already over), so we take over their progress
+function void Coop.teleportToPosition(u16 targetX, u16 targetY, u16 layerFlags, u16 spriteAttr, u8 checkpointNumber)
 {
 	// Keep rings, time and extra-life progress
-	Coop.tp.savedRings = ring_counter
-	Coop.tp.savedTime = timer.alldata
-	Coop.tp.savedLivesGranted = extra_lives_granted
-	Coop.tp.pendingRestore = true
+	Coop.tp.saveState()
 
 	// Temporary checkpoint at the other player's position
 	//  -> Same as what a starpost does, see "Checkpoint.SaveCurrentState"
-	if (checkpoint.number == 0)
-		checkpoint.number = 1
+	checkpoint.number = max(checkpointNumber, 1)
 	Checkpoint.SaveCurrentState()
 	checkpoint.x = targetX
 	checkpoint.y = targetY
@@ -161,4 +290,103 @@ function void Coop.teleportToPosition(u16 targetX, u16 targetY, u16 layerFlags, 
 
 	// Same as the pause menu's "Restart at checkpoint"
 	restartAtCheckpoint()
+}
+
+
+// What a teleport keeps: rings, time, extra-life progress and the shield
+function void Coop.tp.saveState()
+{
+	Coop.tp.savedRings = ring_counter
+	Coop.tp.savedTime = timer.alldata
+	Coop.tp.savedLivesGranted = extra_lives_granted
+	Coop.tp.savedShield = u8[0xffffb000 + 0x2b] & char.bonus.ALL_SHIELDS
+	Coop.tp.pendingRestore = true
+	Coop.tp.restartSeen = false
+	Coop.tp.restoreWait = 0
+}
+
+// Gives the shield back after the teleport (the same way the game restores it after a special stage, see "RestoreShield")
+function void Coop.tp.restoreShield()
+{
+	u8 shield = Coop.tp.savedShield
+	Coop.tp.savedShield = 0
+	Coop.giveShield(shield)
+}
+
+function void Coop.giveShield(u8 shield)
+{
+	A1 = 0xffffb000
+	if ((shield & char.bonus.ANY_SHIELD) == 0 || (u8[A1 + 0x2b] & char.bonus.ANY_SHIELD) != 0)
+		return		// Had none, or has one already
+
+	u32 init = 0
+	u8 flag = 0
+	if (shield & char.bonus.SHIELD_FIRE)
+	{
+		init = addressof(FireShield.Init)
+		flag = char.bonus.SHIELD_FIRE
+	}
+	else if (shield & char.bonus.SHIELD_LIGHTNING)
+	{
+		init = addressof(LightningShield.Init)
+		flag = char.bonus.SHIELD_LIGHTNING
+	}
+	else if (shield & char.bonus.SHIELD_BUBBLE)
+	{
+		init = addressof(BubbleShield.Init)
+		flag = char.bonus.SHIELD_BUBBLE
+	}
+	else if (Game.getSetting(SETTING_SHIELD_TYPES) != 1)
+	{
+		init = addressof(InstaShield.Init)		// Classic shield (that object draws it when there's no elemental one)
+	}
+	if (init == 0)
+		return
+
+	// Not in water with a shield that water puts out
+	if ((u8[A1 + 0x2a] & char.flag.UNDERWATER) && (flag == char.bonus.SHIELD_FIRE || flag == char.bonus.SHIELD_LIGHTNING))
+		return
+
+	u8[A1 + 0x2b] &= ~char.bonus.ALL_SHIELDS
+	u8[A1 + 0x2b] |= (char.bonus.ANY_SHIELD | flag)
+	u32[0xffffcce8] = init
+	u16[0xffffcce8 + 0x42] = A1.u16
+}
+
+
+// Coming back from a bonus stage: the shield he had (from before, or one he got in there) comes along
+//  -> The game itself only does this in some cases; we remember it ourselves and give it back if it's missing
+global u8   Coop.bonusShield
+global bool Coop.wasInBonus
+global u8   Coop.bonusRestoreWait
+
+function void Coop.bonusShieldUpdate()
+{
+	if (global.game_mode != 0x0c || competition_mode.active)
+		return
+	bool inBonus = (global.zone_act >= 0x1300 && global.zone_act < 0x1600)
+	u8 shield = u8[0xffffb000 + 0x2b] & char.bonus.ALL_SHIELDS
+	bool alive = (u8[0xffffb005] == base_state.NORMAL || u8[0xffffb005] == base_state.HURT)
+	if (Coop.isInLevel() && level.restart == 0 && alive)
+	{
+		if (inBonus)
+		{
+			if (shield != 0)
+				Coop.bonusShield = shield		// Got one in there (keeps the one from before otherwise)
+		}
+		else if (Coop.bonusRestoreWait > 0)
+		{
+			// Back from the bonus stage: give it back after the game had its chance
+			--Coop.bonusRestoreWait
+			if (Coop.bonusRestoreWait == 0 && shield == 0 && Coop.bonusShield != 0)
+				Coop.giveShield(Coop.bonusShield)
+		}
+		else
+		{
+			Coop.bonusShield = shield		// Normal play: whatever he has right now
+		}
+	}
+	if (!inBonus && Coop.wasInBonus)
+		Coop.bonusRestoreWait = 10
+	Coop.wasInBonus = inBonus
 }
