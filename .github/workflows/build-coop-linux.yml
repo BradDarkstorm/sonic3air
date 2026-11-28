@@ -1,0 +1,126 @@
+# Builds the Sonic 3 A.I.R. Online Co-op edition for Linux (64-bit, x86_64).
+# Runs on GitHub's servers -- nothing needs to be installed on your PC.
+#
+# Like the Windows build, it downloads the newest STABLE Sonic 3 A.I.R. release from Eukaryot's repository
+# and applies the co-op changes from the "coop" folder on top (see coop/apply_coop.py).
+#
+# How to use:
+#   1. Actions tab -> "Build Co-op (Linux)" -> "Run workflow" (it also runs on every push).
+#   2. Wait for the run to finish (roughly 15-20 minutes).
+#   3. Download the "Sonic3AIR-Coop-Linux" artifact at the bottom of the run page. Inside is
+#      Sonic3AIR-Coop-Linux.tar.gz (a .tar.gz keeps the game file runnable; a plain zip would lose that).
+#
+# On the Linux PC:
+#   tar xzf Sonic3AIR-Coop-Linux.tar.gz
+#   cd Sonic3AIR-Coop
+#   (put the Sonic 3 & Knuckles ROM "Sonic_Knuckles_wSonic3.bin" in this folder)
+#   ./sonic3air_linux
+
+name: Build Co-op (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_version:
+        description: 'Game version: "latest-stable", or a tag like v26.03.28.0-stable, or "master" for the newest test version'
+        required: false
+        default: 'latest-stable'
+  push:
+    branches: [ main, master, coop ]
+
+jobs:
+  build:
+    # Ubuntu 22.04: the game then also runs on older Linux versions (built against an older system library)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out this repository (for the co-op files)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Pick game version
+        id: version
+        shell: bash
+        run: |
+          wanted="${{ github.event.inputs.game_version }}"
+          if [ -z "$wanted" ] || [ "$wanted" = "latest-stable" ]; then
+            wanted=$(git ls-remote --tags --refs https://github.com/Eukaryot/sonic3air \
+              | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-stable$' \
+              | sed 's/^v//; s/-stable$//' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1)
+            [ -n "$wanted" ] && wanted="v$wanted-stable"
+          fi
+          if [ -z "$wanted" ]; then echo "Could not determine game version"; exit 1; fi
+          echo "Building on game version: $wanted"
+          echo "ref=$wanted" >> "$GITHUB_OUTPUT"
+
+      - name: Install build tools and libraries
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libgl1-mesa-dev libglu1-mesa-dev libasound2-dev libpulse-dev \
+            libxcomposite-dev libxxf86vm-dev libcurl4-openssl-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libegl1-mesa-dev libdbus-1-dev libudev-dev
+
+      - name: Download Sonic 3 A.I.R. source (${{ steps.version.outputs.ref }})
+        shell: bash
+        run: git clone --depth 1 --branch "${{ steps.version.outputs.ref }}" https://github.com/Eukaryot/sonic3air.git game
+
+      - name: Apply co-op changes
+        shell: bash
+        run: python3 fork/coop/apply_coop.py game
+
+      - name: Build Sonic 3 A.I.R. (Release)
+        shell: bash
+        run: |
+          mkdir -p game/Oxygen/sonic3air/build/_cmake/build
+          cd game/Oxygen/sonic3air/build/_cmake/build
+          cmake -DCMAKE_BUILD_TYPE=Release ..
+          cmake --build . -j "$(nproc)"
+          ls -la ../../../sonic3air_linux
+
+      - name: Package game folder
+        shell: bash
+        run: |
+          set -e
+          out=package/Sonic3AIR-Coop
+          mkdir -p "$out"
+          cp game/Oxygen/sonic3air/sonic3air_linux "$out/"
+          strip "$out/sonic3air_linux"
+          chmod +x "$out/sonic3air_linux"
+
+          cp -r game/Oxygen/sonic3air/data "$out/data"
+          # The engine's own data (shaders, fonts, icon) normally comes from ../oxygenengine/data during development;
+          # merge it into the game's data folder so the package runs standalone (no files overlap)
+          cp -rn game/Oxygen/oxygenengine/data/. "$out/data/"
+          cp -r game/Oxygen/sonic3air/scripts "$out/scripts"
+          cp game/Oxygen/sonic3air/oxygenproject.json "$out/"
+
+          # Player-friendly config: no developer shortcuts
+          sed -E -e 's/"EnforceDebugMode":[[:space:]]*"1"/"EnforceDebugMode": "0"/' \
+                 -e 's/"SkipExitConfirmation":[[:space:]]*"1"/"SkipExitConfirmation": "0"/' \
+                 -e 's/"LoadSaveState":[[:space:]]*"[^"]*",?//' \
+                 -e 's/"StartPhase":[[:space:]]*"[0-9]"/"StartPhase": "1"/' \
+                 game/Oxygen/sonic3air/config.json > "$out/config.json"
+
+          # Portable save data: a local "savedata" folder makes this copy use its own saves, settings and mods,
+          # separate from a normal Sonic 3 A.I.R. install
+          mkdir -p "$out/savedata/mods"
+          cp -r "fork/coop/mod/S3AIR Online Coop" "$out/savedata/mods/"
+          echo '{ "ActiveMods": [ "S3AIR Online Coop" ] }' > "$out/savedata/mods/active-mods.json"
+
+          # Example network config + guide + version info
+          cp fork/coop/coop.json "$out/"
+          cp fork/coop/README.md "$out/CO-OP README.md"
+          echo "Built on Sonic 3 A.I.R. ${{ steps.version.outputs.ref }} (Linux x86_64)" > "$out/GAME VERSION.txt"
+
+          # .tar.gz keeps the "runnable" flag on sonic3air_linux (artifact zips lose it)
+          tar -C package -czf package/Sonic3AIR-Coop-Linux.tar.gz Sonic3AIR-Coop
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sonic3AIR-Coop-Linux
+          path: package/Sonic3AIR-Coop-Linux.tar.gz
