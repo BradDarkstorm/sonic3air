@@ -14,7 +14,9 @@
  - coop_bosses:   shared boss health, spectating after dying, gathering at the boss
  - coop_special:  special stages together, shared emeralds
  - coop_carry:    Tails carrying other players
- - coop_ride:     riding on other players (Fat Amy's ball mode)
+ - coop_ride:     riding on other players (Fat Amy's ball mode, Knuckles, Sonic)
+ - coop_lives:    out of lives: no Game Over while others play on, they can give you lives
+ - coop_ice:      Ice Cap's ice blocks: everyone sees them, and anyone can break a frozen player out
 
 	Future-proofing rules followed in this mod:
 	 - Never copy-and-edit base game functions. Only use own hook functions or
@@ -34,3 +36,5 @@ include coop_bosses
 include coop_special
 include coop_carry
 include coop_ride
+include coop_lives
+include coop_ice

@@ -58,6 +58,8 @@ function void Coop.sessionUpdate()
 	Coop.giantRingsUpdate()
 	Coop.carryUpdate()
 	Coop.rideUpdate()
+	Coop.livesUpdate()
+	Coop.iceUpdate()
 
 	Coop.drawStatus()
 }
@@ -142,6 +144,14 @@ function void Coop.processMessages()
 		else if (msgType == MSG_SUPER_RING)
 		{
 			Coop.onSuperRingMessage(sender, size)
+		}
+		else if (msgType == MSG_GIVE_LIFE)
+		{
+			Coop.onGiveLifeMessage(sender, size)
+		}
+		else if (msgType == MSG_ICE_BREAK)
+		{
+			Coop.onIceBreakMessage(sender, size)
 		}
 		else if (msgType == MSG_TP_REQUEST)
 		{

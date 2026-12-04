@@ -1,0 +1,123 @@
+//-------------------------------------------------------//
+// Online Co-op: Ice Cap's ice blocks                    //
+//-------------------------------------------------------//
+
+// How it works:
+//  - A frozen player (caught by a Freezer badnik, in an ice block) tells the others in their presence messages.
+//    Everyone sees the ice block around them, drawn from the same art the game uses.
+//  - Like a CPU Tails can, anyone else can break them out: come down on (or roll into) the ice block while rolling or
+//    spindashing. You bounce off it, as in the game, and the frozen player's own ice block breaks open.
+
+constant u8  MSG_ICE_BREAK				= 0x25		// Reliable, to one player: I broke your ice block
+constant u8  PRESENCE_FLAG3_FROZEN		= 0x02		// In an ice block
+
+global u32 Coop.ice.block				// Our own ice block object (0 = not frozen)
+global u8  Coop.ice.breakTimer			// Someone broke our ice block: break it within these frames
+global u8  Coop.ice.cooldown
+
+
+function u32 Coop.ice.findOwnBlock()
+{
+	if ((global.zone_act >> 8) != 0x05 || !Coop.isInLevel())
+		return 0
+	for (u32 obj = 0xffffb128; obj < 0xffffb128 + u32(COOP_NUM_SLOTS) * 0x4a; obj += 0x4a)
+	{
+		u32 update = u32[obj]
+		if ((update == 0x08a80c || update == 0x08a84c) && u16[obj + 0x44] == 0xb000)
+			return obj
+	}
+	return 0
+}
+
+
+function void Coop.iceUpdate()
+{
+	if (!Net.isOnline())
+	{
+		Coop.ice.block = 0
+		Coop.ice.breakTimer = 0
+		return
+	}
+
+	Coop.ice.block = Coop.ice.findOwnBlock()
+	if (Coop.ice.breakTimer > 0)
+		--Coop.ice.breakTimer
+	if (Coop.ice.cooldown > 0)
+		--Coop.ice.cooldown
+
+	// Can we break someone else out? The game's own check (see "fn08aa38"): the other character rolling or
+	// spindashing, not moving up, touching the ice block
+	if (Coop.ice.cooldown > 0 || Coop.ice.block != 0 || !Coop.isInLevel() || (global.zone_act >> 8) != 0x05)
+		return
+	A0 = 0xffffb000
+	if (char.base_state != base_state.NORMAL || char.velocity.y < 0 || u8[A0 + 0x2e] != 0)
+		return
+	if (char.state != char.state.ROLLING && char.state != char.state.SPINDASH)
+		return
+
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		u32 block = Coop.getPlayerBlock(id)
+		if (u8[block] == 0 || id == Net.getLocalPlayerId())
+			continue
+		u32 data = block + 0x10
+		if ((u8[data + 0x1c] & PRESENCE_FLAG3_FROZEN) == 0 || (u8[data + 0x0f] & PRESENCE_FLAG2_AWAY) || u16[data + 0x02] != global.zone_act.apparent)
+			continue
+		s16 dx = s16(u16[data + 0x04] - char.position.x.u16)
+		s16 dy = s16(u16[data + 0x06] - char.position.y.u16)
+		if (abs(dx) < 0x18 && abs(dy) < 0x20)
+		{
+			// Bounce off it, as the game does
+			char.velocity.y = -char.velocity.y
+			u32 msg = COOP_MEM_SEND
+			u8[msg + 0] = MSG_ICE_BREAK
+			u8[msg + 1] = 0
+			Net.send(id, msg, 2, true)
+			Coop.ice.cooldown = 30
+			return
+		}
+	}
+}
+
+
+function void Coop.onIceBreakMessage(u8 sender, u16 size)
+{
+	if (Coop.ice.block != 0)
+		Coop.ice.breakTimer = 10
+}
+
+
+// The ice block's check whether the other character breaks it: also when someone online did
+//# address-hook(0x08aa38) end(0x08aa8c)
+function void fn08aa38()
+{
+	if (Coop.ice.breakTimer > 0 && u16[A0 + 0x44] == 0xb000)
+	{
+		Coop.ice.breakTimer = 0
+		_setZeroFlagByValue(1)		// (= broken)
+		return
+	}
+	base.fn08aa38()
+}
+
+
+// The ice block around a frozen remote player (screen position of their character), from the game's own art
+function void Coop.ice.drawBlock(s32 px, s32 py)
+{
+	if ((global.zone_act >> 8) != 0x05)
+		return		// (its art is only loaded in Ice Cap)
+
+	// Ice block object attributes (see "fn08a7ae"): mappings, sprite attributes, priority, box size, frame
+	u32 table = 0x08aaaa
+	u32 mapping = u32[table]
+	u16 attributes = u16[table + 4]
+	u8 frame = u8[table + 10]
+	u32 address = mapping + s16[mapping + u32(frame) * 2]
+	u16 count = u16[address]
+	address += 2
+	for (u16 i = 0; i < count; ++i)
+	{
+		Renderer.drawVdpSprite(px + s16[address + 4], py + s8[address], u8[address + 1], u16[address + 2] + attributes, 0x9f00)
+		address += 6
+	}
+}

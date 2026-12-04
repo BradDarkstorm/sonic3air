@@ -18,14 +18,16 @@
 #include "oxygen_netcore/network/ConnectionListener.h"
 #include "oxygen_netcore/network/ConnectionManager.h"
 #include "oxygen_netcore/network/NetConnection.h"
+#include "oxygen/rendering/parts/SpriteManager.h"
 
 namespace lemon
 {
 	class Module;
 }
+class Mod;
 
 
-class CoopNet : public ConnectionListenerInterface
+class CoopNet : public ConnectionListenerInterface, public SpriteManager::SpriteListener
 {
 public:
 	static const constexpr uint8  MAX_PLAYERS = 8;
@@ -56,6 +58,20 @@ public:
 		std::string mName;
 	};
 
+	// Sprite capture: records the custom sprites drawn with certain sprite tags (e.g. the player character's object address)
+	static const constexpr size_t NUM_CAPTURE_TAGS = 4;
+	static const constexpr size_t MAX_CAPTURED_SPRITES = 16;
+	struct CapturedSprite
+	{
+		uint64 mKey = 0;
+		Vec2i  mOffset;				// Relative to the tagged position
+		uint16 mAtex = 0;
+		uint8  mFlags = 0;			// Only 0x40 = priority flag
+		uint16 mRenderQueue = 0;
+		uint32 mTintColor = 0xffffffff;	// RGBA
+		float  mMatrix[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+	};
+
 public:
 	static CoopNet& instance();
 	static void registerScriptBindings(lemon::Module& module);
@@ -83,16 +99,28 @@ public:
 	inline const PlayerInfo& getPlayerInfo(uint8 id) const  { static PlayerInfo EMPTY; return (id < MAX_PLAYERS) ? mPlayers[id] : EMPTY; }
 	uint8 getNumPlayers() const;
 
-	inline void setSignature(std::string_view signature)	{ mSignature = signature; }
+	void setSignature(std::string_view signature);
 	inline void setPlayerName(std::string_view name)		{ mLocalName = name; }
 
 	inline uint8 getConfigMode() const					{ return mConfigMode; }
+
+	// Matching the host's mods: the game tells us every frame whether it's in the main menu (where switching is safe)
+	inline void setModSyncAllowed(bool allowed)			{ mModSyncAllowed = allowed; }
+	inline const std::string& getModSyncText() const	{ return mModSyncText; }
+	inline bool isSwitchingMods() const					{ return mSwitchingMods; }
+
+	void setCaptureTag(uint8 index, uint64 spriteTag);
+	inline const std::vector<CapturedSprite>& getCapturedSprites() const  { return mCapturedLastFrame; }
 
 protected:
 	// ConnectionListenerInterface
 	virtual NetConnection* createNetConnection(ConnectionManager& connectionManager, const SocketAddress& senderAddress) override;
 	virtual void destroyNetConnection(NetConnection& connection) override;
 	virtual bool onReceivedPacket(ReceivedPacketEvaluation& evaluation) override;
+
+	// SpriteManager::SpriteListener
+	virtual void onSpriteFrameStart() override;
+	virtual void onTaggedCustomSprite(uint64 key, const Vec2i& screenPosition, uint16 atex, uint8 flags, uint16 renderQueue, const Color& tintColor, const Transform2D& transformation, uint64 spriteTag, const Vec2i& taggedPosition) override;
 
 private:
 	struct Peer : public NetConnection
@@ -111,6 +139,9 @@ private:
 	void relayFromHost(uint8 sender, uint8 target, const std::vector<uint8>& data, bool reliable, Peer* exclude);
 	Peer* findPeerByPlayerID(uint8 id);
 	void loadConfig();
+	void autoStart();
+	void prepareModSync(const std::vector<std::string>& ids, const std::vector<std::string>& names, const std::vector<std::string>& versions);
+	static bool isModSyncIgnored(const Mod& mod);
 
 private:
 	UDPSocket mUDPSocket;
@@ -131,7 +162,22 @@ private:
 	std::deque<Message> mIncoming;
 
 	std::string mSignature;
+	bool mSignatureFromEngine = false;
 	std::string mLocalName = "Player";
+	bool mAutoStartTried = false;
+
+	// Matching the host's mods (client)
+	bool mModSyncPending = false;
+	bool mModSyncAllowed = false;
+	bool mSwitchingMods = false;
+	std::vector<Mod*> mModSyncList;
+	std::string mModSyncText;
+	std::string mModSyncMissing;
+
+	// Sprite capture
+	uint64 mCaptureTags[NUM_CAPTURE_TAGS] = { 0 };
+	std::vector<CapturedSprite> mCapturingThisFrame;
+	std::vector<CapturedSprite> mCapturedLastFrame;
 
 	// From "coop.json"
 	bool mConfigLoaded = false;

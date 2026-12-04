@@ -152,7 +152,7 @@ function void Coop.sendPresence()
 	if (u8[0xffffb005] >= base_state.DIED)
 		flags |= PRESENCE_FLAG_DEAD
 	u8[msg + 0x0c] = flags
-	u8 flags2 = Coop.isInBossFight() ? PRESENCE_FLAG2_IN_BOSS : 0
+	u8 flags2 = (Coop.isInBossFight() || Coop.isPassengerAtBoss()) ? PRESENCE_FLAG2_IN_BOSS : 0
 	if (Net.isHost() || Coop.stage.followedOnce)
 		flags2 |= PRESENCE_FLAG2_SYNCED
 	if (char.character == CHARACTER_TAILS && char.double_jump_state != 0 && (char.flags & char.flag.IN_AIR) && u8[0xffffb005] == base_state.NORMAL)
@@ -168,6 +168,8 @@ function void Coop.sendPresence()
 	Coop.writeRidePresence(msg)
 	s16[msg + 0x18] = char.velocity.x
 	s16[msg + 0x1a] = char.velocity.y
+	u8[msg + 0x1c] = (Coop.lives.out ? PRESENCE_FLAG3_NO_LIVES : 0) | (Coop.ice.block != 0 ? PRESENCE_FLAG3_FROZEN : 0)
+	u8[msg + 0x1d] = lives_counter
 
 	Net.send(NET_TARGET_ALL, msg, PRESENCE_SIZE, false)
 }
@@ -179,6 +181,8 @@ function void Coop.sendAwayPresence()
 	zeroMemory(msg, PRESENCE_SIZE)
 	u8[msg + 0x00] = MSG_PRESENCE
 	u16[msg + 0x02] = Coop.getHomeStage()
+	u8[msg + 0x1c] = Coop.lives.out ? PRESENCE_FLAG3_NO_LIVES : 0
+	u8[msg + 0x1d] = lives_counter
 	u8[msg + 0x0f] = PRESENCE_FLAG2_AWAY | Coop.getSpecialFlags()
 	Net.send(NET_TARGET_ALL, msg, PRESENCE_SIZE, false)
 }
@@ -419,6 +423,8 @@ function void Coop.drawRemotePlayers()
 			{
 				u8 alpha = (Coop.setting.opacity == 1) ? 0xa0 : 0xff
 				Coop.drawRemotePlayer(id, px, py, alpha, 0x100, false)
+				if (u8[data + 0x1c] & PRESENCE_FLAG3_FROZEN)
+					Coop.ice.drawBlock(px, py)
 
 				// Boosting (or boosted by a rider): flame aura
 				if ((u8[data + 0x15] & (PRESENCE_RIDE_FLAME | PRESENCE_RIDE_RIDING)) == PRESENCE_RIDE_FLAME)

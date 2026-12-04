@@ -39,18 +39,23 @@ This is **phase 1** (the foundation). See "Roadmap" for what comes next.
   - Normally you land right where they are.
   - If they're in a boss fight, an auto-scrolling part, or anywhere the camera is locked, you land at **their last starpost** instead, exactly as if you'd touched it, and run the rest of the way. Landing in the middle of scripted events can break them, while starposts are what the game is built to restore from.
   - Mod setting *Teleport To: Their Starpost* always uses their last starpost, the safest choice.
-- **Bonus stages:** you come back from a bonus stage with your shield, whether you had it before or got it in there.
+- **Bonus and special stages:** you come back from a bonus or special stage with your shield, whether you had it before or got it in there.
 - Players in a special or bonus stage count as "away": they're not shown, can't be teleported to, and the boss waits for them.
-- **Bosses:** boss health is shared. Every hit anyone lands counts on everyone's boss, which flashes and reacts as if you'd hit it, and it's defeated for everyone together. If you get there late, your boss already has the damage others did.
-- **Dying at a boss:** if a teammate in your stage is still alive, you **spectate** instead of restarting, and the fight keeps going on your screen. Once the boss is beaten, you're brought back next to a teammate. If everyone dies, everyone restarts as usual and the boss starts over at full health.
+- **Bosses:** boss health is shared. Every hit anyone lands counts on everyone's boss, which flashes and reacts as if you'd hit it, and it's defeated for everyone together. If you get there late, your boss already has the damage others did. This includes bosses with unusual weak points, like Carnival Night 1 (hit by knocking its spinning top into it).
+- **Dying at a boss:** if a teammate in your stage is still alive, you **spectate** instead of restarting, and the fight keeps going on your screen. If the boss ends the act (signpost, capsule), you stay down once it's beaten and go on to the next act together with everyone, starting fresh there. After a boss in the middle of an act, you're brought back next to a teammate. If everyone dies, everyone restarts as usual and the boss starts over at full health.
+- **Out of lives:** online there's no Game Over while others are still playing. You stay down, and anyone alive can give you one of their lives with the **Back** button (they need at least 2; free with the "infinite lives" option). You come back next to a teammate, or at your last starpost if nobody's in your stage. Only when nobody else is left alive is it the real Game Over.
 - **Getting to the boss (the host's settings count for everyone):**
   - *Boss: Move Everyone There* (default on): when someone reaches a boss, everyone else in the stage is teleported there.
   - *Boss: Wait for Everyone* (default off): the game holds at the boss with "WAITING FOR EVERYONE..." until all players are there. Press Start to go ahead anyway; it also gives up after a minute.
   - *Boss: Extra HP per Player* (default off, host decides): each boss takes this many extra hits (0–8) for every player beyond the first, e.g. +2 with 4 players = 6 extra hits.
   - *Next Act: Others Follow After* (default 20 seconds, host decides): when someone reaches the next act first, everyone else gets this long to get there by themselves (a countdown shows at the top) before they are moved.
-- **Special stages:** when someone jumps into a giant ring, everyone else in the stage comes along, unless they're in a boss fight. Each player plays their own Blue Spheres stage, and comes back to where they were standing. When you're done, the results screen shows "WAITING FOR OTHERS..." until everyone has finished (2 minutes at most). **If anyone wins, everyone gets the emerald**, including players who stayed behind. A giant ring someone used is gone for everyone in that act, including the 50-ring bonus rings once you have all the emeralds.
+- **Special stages:** when someone jumps into a giant ring, everyone else in the stage comes along, unless they're in a boss fight. Each player plays their own Blue Spheres stage, and comes back to where they were standing. When you're done, the results screen shows "WAITING FOR OTHERS..." until everyone has finished (2 minutes at most). **If anyone wins, everyone gets the emerald**, including players who stayed behind. A giant ring someone used is gone for everyone in that act, including the 50-ring bonus rings once you have all the emeralds. Every new zone starts with all its giant rings back, however you got there.
+- **Late joiners and emeralds:** anyone who joins mid-run gets the host's Chaos and Super Emeralds (you never lose any of your own).
+- **Ice Cap ice blocks:** when a Freezer badnik freezes someone, everyone sees the ice block around them, and anyone can break them out the way a CPU Tails does: roll or spindash into it, or come down on it while rolling. You bounce off it, as in the game.
+- **Bosses that push back:** Robotnik's escape at the end of Death Egg, the Death Egg robot and Mushroom Hill 2 stop or knock back whoever hit them. Only the player who actually landed the hit gets that, not everyone.
 - **Tails carrying:** when another player is flying as Tails, they pick you up when you're just below them, whether you jump up to them or are standing on the ground, just like a player-controlled sidekick Tails. Hold down to avoid being picked up. Press jump to let go (hold a direction to jump off sideways). Getting hurt, or Tails landing or stopping flying, drops you. You still collect rings and hit badniks while hanging on. Your own game does the carrying, using Tails' position and speed, so it isn't affected by lag on your side. Tails may look a little ahead of where they are on their own screen when the connection is slow.
 - Mod settings (Options → Mods → Online Co-op): player names, off-screen markers, solid or see-through players, and the two boss options.
+- **Riding on Sonic:** as Sonic (or a character based on him), duck and press **C** (X on most controllers), the same as Amy XL's ball mode. A and B still spindash. He goes into the looping part of his victory pose and waits. Pressing any direction cancels it. Another player leaps onto his back, the same way as onto a gliding Knuckles, and then Sonic runs and jumps as usual with them holding on. His speed and jumps don't change. Riders get the same things as on Amy XL's ball: they can't be knocked off by hits, they plough through badniks, they get the rings and monitors Sonic runs through, and B does their character's ride ability (Sonic types boost him, Knuckles types start the invincible power charge, which also lets their mount break the walls and rocks only Knuckles can break, Tails types swap to carrying him, Blaze holds B for the flame boost, Fang, Cream, Reimu, Sakuya and Flandre attack). Jump to get off. When the last rider gets off, Sonic is back to normal.
 - **Keep Online Co-op at the top of your active mods list**, so it runs around other mods' changes. Some character mods (like Amy Galore) replace game functions the co-op mod hooks into.
 
 ### Modded characters
@@ -66,6 +71,7 @@ Everyone needs the same co-op mod version. If versions differ, the host turns th
 The game connects as soon as it reaches the main menu. A joining player whose active mods differ from the host's gets the host's list switched on automatically, in the host's order, while still in the main menu, before pressing **Normal Game**. Mods the host doesn't use are switched off. It's saved, so it stays that way after a restart.
 - Only mods you have installed can be switched on. Any of the host's mods you're missing are named at the top of the screen ("you don't have: ..."): get those from the host.
 - If you're already playing when you connect, the top of the screen says so; go back to the main menu and it switches there.
+- **Mods that stay out of the sync:** a mod can put `"OnlineCoopSync": "Ignore"` in its `mod.json` (in `"Metadata"`), for example a music mod. Then the host doesn't send it, and every player keeps their own: whether it's on, and which one. Yours stay on, at the bottom of your list.
 - After updating to a new version of this co-op build, the first start may say "Failed to load 'scripts.bin'". Press OK (or delete `saves/scripts.bin`); the game rebuilds it.
 
 ---
@@ -78,6 +84,8 @@ GitHub builds the game for you. Each build downloads the **newest stable** Sonic
 2. Open the **Actions** tab. If GitHub asks, click "I understand my workflows, go ahead and enable them".
 3. Pick **Build Co-op (Windows)** → **Run workflow**. It also runs automatically whenever you change files in the repository.
 4. When it finishes (about 30 min the first time, faster after that), download **Sonic3AIR-Coop-Windows** from the bottom of the run page. That zip is the game. `GAME VERSION.txt` inside says which release it's built on.
+
+**Linux:** pick **Build Co-op (Linux)** instead (about 15-20 minutes) and download **Sonic3AIR-Coop-Linux**. Inside is `Sonic3AIR-Coop-Linux.tar.gz` (a .tar.gz, so the game file stays runnable). On the Linux PC: `tar xzf Sonic3AIR-Coop-Linux.tar.gz`, put the ROM in the `Sonic3AIR-Coop` folder, then run `./sonic3air_linux` from inside it. It's built for 64-bit PCs (x86_64) and needs `libcurl`, which almost every Linux desktop already has. Windows and Linux players can play together as long as both builds have the same co-op version.
 
 ### Updating to a new Sonic 3 A.I.R. version
 Just run the workflow again; it picks up the newest stable release by itself. If a game update moved one of the few spots the co-op changes hook into, the "Apply co-op changes" step fails and says exactly which file and spot. In **Run workflow** you can also type a specific version, like `v26.03.28.0-stable`, or `master` for the newest test version.
@@ -92,7 +100,8 @@ Just run the workflow again; it picks up the newest stable release by itself. If
 | `coop/apply_coop.py` | Copies those files into the game source and adds a few marked lines (`// CoopNet addition`) to 4 existing engine files and the Visual Studio project. Each edit looks for a short piece of the original text, so it keeps working across game versions. |
 | `coop/mod/S3AIR Online Coop/` | The co-op script mod (all gameplay sync lives here). |
 | `coop/coop.json`, `coop/README.md` | Example config and this guide. |
-| `.github/workflows/build-coop-windows.yml` | The GitHub build. |
+| `.github/workflows/build-coop-windows.yml` | The GitHub build (Windows). |
+| `.github/workflows/build-coop-linux.yml` | The GitHub build (Linux). |
 
 ### `Net.*` functions available to scripts
 ```

@@ -29,6 +29,8 @@ global bool Coop.stage.hostAllEmeralds		// Host has all 7 Chaos or all 7 Super E
 global u16 Coop.stage.pendingTarget
 global u16 Coop.stage.pendingTimer
 global bool Coop.stage.pendingActive
+global u16 Coop.stage.pendingHeld		// Frames the countdown was held (results / our own end-of-act cutscene)
+global bool Coop.stage.pendingForce		// Start was pressed: go now, whatever holds the countdown
 
 
 function void Coop.stageUpdate()
@@ -84,7 +86,10 @@ function void Coop.stageHostUpdate()
 		u16[COOP_MEM_SEND + 2] = stage
 		u8[COOP_MEM_SEND + 4] = Coop.setting.catchUpDelay
 		u8[COOP_MEM_SEND + 5] = Coop.hasAllEmeralds() ? 0x01 : 0x00
-		Net.send(NET_TARGET_ALL, COOP_MEM_SEND, 6, true)
+		// Our emeralds (one byte each, as the game keeps them), so players who join later catch up
+		for (u8 i = 0; i < 7; ++i)
+			u8[COOP_MEM_SEND + 6 + i] = u8[0xffffffb2 + i]
+		Net.send(NET_TARGET_ALL, COOP_MEM_SEND, 13, true)
 	}
 }
 
@@ -102,6 +107,25 @@ function void Coop.onStageMessage(u8 sender, u16 size)
 	{
 		Coop.stage.hostCatchUpDelay = u8[COOP_MEM_RECV + 4]
 		Coop.stage.hostAllEmeralds = (u8[COOP_MEM_RECV + 5] & 0x01) != 0
+	}
+	if (size >= 13)
+		Coop.catchUpEmeralds(COOP_MEM_RECV + 6)
+}
+
+
+// Late joiners (or anyone behind): get the emeralds the host has (never takes any away)
+function void Coop.catchUpEmeralds(u32 hostStates)
+{
+	if (!Coop.isInLevel() || global.stage_type != 0 || Coop.special.inRun)
+		return
+	for (u8 i = 0; i < 7; ++i)
+	{
+		u8 host = u8[hostStates + i] & 0x03		// 0 = none, 1 = Chaos Emerald, 2 = Chaos Emerald given to the Master Emerald, 3 = Super Emerald
+		u8 own = u8[0xffffffb2 + i] & 0x03
+		if (host != 0 && own == 0)
+			Coop.giveEmerald(i, 0)
+		if (host == 3 && (u8[0xffffffb2 + i] & 0x03) < 3)
+			Coop.giveEmerald(i, 1)
 	}
 }
 
@@ -150,12 +174,39 @@ function bool Coop.updatePendingMove(u16 target)
 		Coop.stage.pendingActive = true
 		Coop.stage.pendingTarget = target
 		Coop.stage.pendingTimer = Coop.getCatchUpFrames()
+		Coop.stage.pendingHeld = 0
+		Coop.stage.pendingForce = false
+	}
+
+	// Down after a boss that ended the act (spectating, see coop_bosses): go along right away, and start fresh there
+	if (Coop.boss.spectating && Coop.boss.actEnd)
+		Coop.stage.pendingForce = true
+
+	if (Coop.stage.pendingForce)
+	{
+		Coop.stage.pendingActive = false
+		Coop.stage.pendingForce = false
+		return true
 	}
 
 	// Countdown only runs while actually playing (not paused, not waiting at a boss)
 	//  -> Also not while our own signpost / results are going (we beat the boss too, and get our act clear first)
-	if (level.wait_for_results != 0)
+	//  -> Held for half a minute at most in all (with what's below): if the results never come (e.g. a boss that
+	//     broke), it goes on by itself
+	if (level.wait_for_results != 0 && Coop.stage.pendingHeld < 30 * 60)
 	{
+		++Coop.stage.pendingHeld
+		if (Coop.stage.pendingTimer < 5 * 60)
+			Coop.stage.pendingTimer = 5 * 60
+		return false
+	}
+
+	//  -> Same while the game is steering us through our own cutscene after the act (e.g. Sonic's run onto the bridge
+	//     at the end of Angel Island 2, where Knuckles shows up): others' stories may not have it, and we'd get pulled
+	//     out of the middle of it.
+	if (player1.control_override != 0 && Coop.stage.pendingHeld < 30 * 60 && u8[0xffffb005] < base_state.DIED)
+	{
+		++Coop.stage.pendingHeld
 		if (Coop.stage.pendingTimer < 5 * 60)
 			Coop.stage.pendingTimer = 5 * 60
 		return false
@@ -192,6 +243,13 @@ function void Coop.stageClientUpdate()
 
 	// Can only switch stage while playing a normal level (the player needs to start a game first)
 	if (!Coop.isInLevel() || global.stage_type != 0 || global.zone_act == COOP_STAGE_CAVE)
+	{
+		Coop.stage.pendingActive = false
+		return
+	}
+
+	// Out of lives: stay here until someone gives us one (we'd come back to life without one otherwise)
+	if (Coop.lives.out)
 	{
 		Coop.stage.pendingActive = false
 		return
@@ -238,6 +296,11 @@ function void Coop.hostFollowForward()
 {
 	if (!Coop.isInLevel() || global.stage_type != 0 || level.restart != 0)
 		return
+	if (Coop.lives.out)
+	{
+		Coop.stage.pendingActive = false
+		return		// (see "Coop.stageClientUpdate")
+	}
 
 	u16 ownStage = global.zone_act.apparent
 	u16 bestStage = ownStage

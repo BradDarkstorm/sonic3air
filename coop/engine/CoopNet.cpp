@@ -454,6 +454,8 @@ bool CoopNet::onReceivedPacket(ReceivedPacketEvaluation& evaluation)
 			{
 				for (const Mod* mod : ModManager::instance().getActiveMods())
 				{
+					if (isModSyncIgnored(*mod))
+						continue;		// Everyone keeps their own (e.g. music mods)
 					answer.mModIDs.push_back(mod->mUniqueID);
 					answer.mModNames.push_back(mod->mDisplayName);
 					answer.mModVersions.push_back(mod->mModVersion);
@@ -673,6 +675,34 @@ void CoopNet::autoStart()
 	}
 }
 
+bool CoopNet::isModSyncIgnored(const Mod& mod)
+{
+	// A mod can ask to be left out of the mod sync with  "OnlineCoopSync": "Ignore"  in its mod.json ("Metadata" or top level)
+	static std::map<std::wstring, bool> cache;
+	const auto it = cache.find(mod.mFullPath);
+	if (it != cache.end())
+		return it->second;
+
+	std::wstring path = mod.mFullPath;
+	if (!path.empty() && path.back() != L'/' && path.back() != L'\\')
+		path += L'/';
+	const Json::Value root = JsonHelper::loadFile(path + L"mod.json");
+	bool ignored = false;
+	for (const Json::Value* node : { &root["Metadata"], &root })
+	{
+		if (node->isObject() && (*node)["OnlineCoopSync"].isString())
+		{
+			std::string value = (*node)["OnlineCoopSync"].asString();
+			for (char& ch : value)
+				ch = (char)std::tolower((unsigned char)ch);
+			if (value == "ignore")
+				ignored = true;
+		}
+	}
+	cache[mod.mFullPath] = ignored;
+	return ignored;
+}
+
 void CoopNet::prepareModSync(const std::vector<std::string>& ids, const std::vector<std::string>& names, const std::vector<std::string>& versions)
 {
 	ModManager& modManager = ModManager::instance();
@@ -715,6 +745,13 @@ void CoopNet::prepareModSync(const std::vector<std::string>& ids, const std::vec
 	}
 	if (numMissing > 4)
 		missing += " +" + std::to_string(numMissing - 4) + " more";
+
+	// Mods marked to stay out of the sync (e.g. music mods): ours stay on, at the bottom of the list
+	for (Mod* mod : modManager.getActiveMods())
+	{
+		if (isModSyncIgnored(*mod) && std::find(wanted.begin(), wanted.end(), mod) == wanted.end())
+			wanted.push_back(mod);
+	}
 
 	mModSyncMissing = (numMissing > 0) ? (" - you don't have: " + missing) : "";
 	if (!otherVersions.empty())

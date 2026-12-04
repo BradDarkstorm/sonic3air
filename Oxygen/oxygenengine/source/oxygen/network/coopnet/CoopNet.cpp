@@ -10,7 +10,14 @@
 #include "oxygen/network/coopnet/CoopNet.h"
 #include "oxygen/application/Configuration.h"
 #include "oxygen/helper/JsonHelper.h"
+#include "oxygen/application/Application.h"
+#if __has_include("oxygen/engine/modding/ModManager.h")
+	#include "oxygen/engine/modding/ModManager.h"			// Newer engine versions
+#else
+	#include "oxygen/application/modding/ModManager.h"		// Stable releases
+#endif
 #include "oxygen/simulation/EmulatorInterface.h"
+#include "oxygen/simulation/Simulation.h"
 #include "oxygen/simulation/RuntimeEnvironment.h"
 
 #include "oxygen_netcore/network/HighLevelPacketBase.h"
@@ -22,7 +29,9 @@
 
 namespace
 {
-	static const constexpr uint16 COOPNET_PROTOCOL_VERSION = 1;
+	static const constexpr uint16 COOPNET_PROTOCOL_VERSION = 2;		// 2: the welcome carries the host's active mods
+
+	static const constexpr char* COOP_MOD_ID = "s3air.online-coop";
 
 	// Client -> host, first packet after connecting
 	struct CoopHelloPacket : public highlevel::PacketBase
@@ -50,11 +59,26 @@ namespace
 		uint8 mPlayerID = 0;
 		std::string mReason;
 
+		// The host's active mods, lowest priority first (as in the mods list from bottom to top)
+		std::vector<std::string> mModIDs;
+		std::vector<std::string> mModNames;
+		std::vector<std::string> mModVersions;
+
 		virtual void serializeContent(VectorBinarySerializer& serializer, uint8 protocolVersion) override
 		{
 			serializer.serialize(mAccepted);
 			serializer.serialize(mPlayerID);
 			serializer.serialize(mReason, 255);
+
+			serializer.serializeArraySize(mModIDs, 256);
+			mModNames.resize(mModIDs.size());
+			mModVersions.resize(mModIDs.size());
+			for (size_t k = 0; k < mModIDs.size(); ++k)
+			{
+				serializer.serialize(mModIDs[k], 128);
+				serializer.serialize(mModNames[k], 128);
+				serializer.serialize(mModVersions[k], 64);
+			}
 		}
 	};
 
@@ -110,7 +134,58 @@ CoopNet::CoopNet() :
 
 CoopNet::~CoopNet()
 {
+	if (SpriteManager::mSpriteListener == this)
+		SpriteManager::mSpriteListener = nullptr;
 	closeAll();
+}
+
+void CoopNet::setCaptureTag(uint8 index, uint64 spriteTag)
+{
+	if (index >= NUM_CAPTURE_TAGS)
+		return;
+	mCaptureTags[index] = spriteTag;
+
+	// Only listen to sprites while there's anything to capture
+	bool anyTag = false;
+	for (uint64 tag : mCaptureTags)
+		anyTag |= (tag != 0);
+	SpriteManager::mSpriteListener = anyTag ? this : nullptr;
+	if (!anyTag)
+	{
+		mCapturingThisFrame.clear();
+		mCapturedLastFrame.clear();
+	}
+}
+
+void CoopNet::onSpriteFrameStart()
+{
+	// Sprite handles get processed after the frame's scripts ran, so a frame's capture is only complete at the start of the next one
+	mCapturedLastFrame.swap(mCapturingThisFrame);
+	mCapturingThisFrame.clear();
+}
+
+void CoopNet::onTaggedCustomSprite(uint64 key, const Vec2i& screenPosition, uint16 atex, uint8 flags, uint16 renderQueue, const Color& tintColor, const Transform2D& transformation, uint64 spriteTag, const Vec2i& taggedPosition)
+{
+	if (mCapturingThisFrame.size() >= MAX_CAPTURED_SPRITES)
+		return;
+
+	bool match = false;
+	for (uint64 tag : mCaptureTags)
+		match |= (tag == spriteTag);
+	if (!match)
+		return;
+
+	CapturedSprite& captured = mCapturingThisFrame.emplace_back();
+	captured.mKey = key;
+	captured.mOffset = screenPosition - taggedPosition;
+	captured.mAtex = atex;
+	captured.mFlags = flags;
+	captured.mRenderQueue = renderQueue;
+	captured.mTintColor = tintColor.getRGBA32();
+	captured.mMatrix[0] = transformation.mMatrix.x;
+	captured.mMatrix[1] = transformation.mMatrix.y;
+	captured.mMatrix[2] = transformation.mMatrix.z;
+	captured.mMatrix[3] = transformation.mMatrix.w;
 }
 
 bool CoopNet::host(uint16 port)
@@ -162,6 +237,9 @@ bool CoopNet::join(std::string_view address, uint16 port)
 
 bool CoopNet::startFromConfig()
 {
+	// Already started (by the engine, when the game started)?
+	if (mState == State::HOSTING || mState == State::CONNECTING || mState == State::CONNECTED)
+		return true;
 	loadConfig();
 	switch (mConfigMode)
 	{
@@ -182,6 +260,31 @@ void CoopNet::leave()
 
 void CoopNet::update(float deltaSeconds)
 {
+	// Start right away in the main menu (once the game is fully up), as configured in "coop.json" -- so a joining
+	// player's mods can be matched to the host's before they start playing
+	if (!mAutoStartTried && mModSyncAllowed && ModManager::hasInstance())
+	{
+		mAutoStartTried = true;
+		autoStart();
+	}
+
+	// Switch to the host's mods, once in the main menu (switching reloads all scripts, so not in the middle of a game)
+	if (mModSyncPending && mModSyncAllowed)
+	{
+		mModSyncPending = false;
+		ModManager& modManager = ModManager::instance();
+		if (mModSyncList != modManager.getActiveMods())
+		{
+			RMX_LOG_INFO("CoopNet: Switching to the host's mods");
+			mSwitchingMods = true;		// (The game restarts its main menu background after this, see "isSwitchingMods")
+			modManager.setActiveMods(mModSyncList);
+			mSwitchingMods = false;
+			modManager.saveActiveMods();
+			mModSyncText = "Mods switched to the host's list" + mModSyncMissing;
+		}
+	}
+	mModSyncAllowed = false;	// (Has to be set again every frame)
+
 	if (!mUDPSocket.isValid())
 		return;
 
@@ -347,6 +450,17 @@ bool CoopNet::onReceivedPacket(ReceivedPacketEvaluation& evaluation)
 					answer.mReason = "Session is full";
 			}
 
+			if (answer.mAccepted)
+			{
+				for (const Mod* mod : ModManager::instance().getActiveMods())
+				{
+					if (isModSyncIgnored(*mod))
+						continue;		// Everyone keeps their own (e.g. music mods)
+					answer.mModIDs.push_back(mod->mUniqueID);
+					answer.mModNames.push_back(mod->mDisplayName);
+					answer.mModVersions.push_back(mod->mModVersion);
+				}
+			}
 			peer.sendPacket(answer);
 			if (answer.mAccepted)
 			{
@@ -380,6 +494,7 @@ bool CoopNet::onReceivedPacket(ReceivedPacketEvaluation& evaluation)
 				mLocalPlayerID = packet.mPlayerID;
 				mStatusText = "Connected as player " + std::to_string(mLocalPlayerID + 1);
 				RMX_LOG_INFO("CoopNet: " << mStatusText);
+				prepareModSync(packet.mModIDs, packet.mModNames, packet.mModVersions);
 			}
 			else
 			{
@@ -534,6 +649,126 @@ CoopNet::Peer* CoopNet::findPeerByPlayerID(uint8 id)
 	return nullptr;
 }
 
+void CoopNet::setSignature(std::string_view signature)
+{
+	// The engine sets its own (from the co-op mod's version) when it starts the session by itself
+	if (!mSignatureFromEngine)
+		mSignature = signature;
+}
+
+void CoopNet::autoStart()
+{
+	loadConfig();
+	if (mConfigMode == 0)
+		return;
+
+	// Only with the co-op mod active; its version is what everyone needs to have the same
+	for (const Mod* mod : ModManager::instance().getActiveMods())
+	{
+		if (mod->mUniqueID == COOP_MOD_ID)
+		{
+			mSignature = std::string(COOP_MOD_ID) + "/" + mod->mModVersion;
+			mSignatureFromEngine = true;
+			startFromConfig();
+			return;
+		}
+	}
+}
+
+bool CoopNet::isModSyncIgnored(const Mod& mod)
+{
+	// A mod can ask to be left out of the mod sync with  "OnlineCoopSync": "Ignore"  in its mod.json ("Metadata" or top level)
+	static std::map<std::wstring, bool> cache;
+	const auto it = cache.find(mod.mFullPath);
+	if (it != cache.end())
+		return it->second;
+
+	std::wstring path = mod.mFullPath;
+	if (!path.empty() && path.back() != L'/' && path.back() != L'\\')
+		path += L'/';
+	const Json::Value root = JsonHelper::loadFile(path + L"mod.json");
+	bool ignored = false;
+	for (const Json::Value* node : { &root["Metadata"], &root })
+	{
+		if (node->isObject() && (*node)["OnlineCoopSync"].isString())
+		{
+			std::string value = (*node)["OnlineCoopSync"].asString();
+			for (char& ch : value)
+				ch = (char)std::tolower((unsigned char)ch);
+			if (value == "ignore")
+				ignored = true;
+		}
+	}
+	cache[mod.mFullPath] = ignored;
+	return ignored;
+}
+
+void CoopNet::prepareModSync(const std::vector<std::string>& ids, const std::vector<std::string>& names, const std::vector<std::string>& versions)
+{
+	ModManager& modManager = ModManager::instance();
+	std::vector<Mod*> wanted;
+	std::string missing;
+	int numMissing = 0;
+	std::string otherVersions;
+	for (size_t k = 0; k < ids.size(); ++k)
+	{
+		Mod* found = nullptr;
+		for (Mod* mod : modManager.getAllMods())
+		{
+			if (!ids[k].empty() && mod->mUniqueID == ids[k])
+			{
+				found = mod;
+				break;
+			}
+		}
+		if (nullptr == found)
+		{
+			for (Mod* mod : modManager.getAllMods())
+			{
+				if (mod->mDisplayName == names[k])
+				{
+					found = mod;
+					break;
+				}
+			}
+		}
+		if (nullptr == found || found->mState == Mod::State::FAILED)
+		{
+			if (numMissing < 4)
+				missing += (numMissing == 0 ? "" : ", ") + names[k];
+			++numMissing;
+			continue;
+		}
+		if (found->mModVersion != versions[k])
+			otherVersions += (otherVersions.empty() ? "" : ", ") + names[k];
+		wanted.push_back(found);
+	}
+	if (numMissing > 4)
+		missing += " +" + std::to_string(numMissing - 4) + " more";
+
+	// Mods marked to stay out of the sync (e.g. music mods): ours stay on, at the bottom of the list
+	for (Mod* mod : modManager.getActiveMods())
+	{
+		if (isModSyncIgnored(*mod) && std::find(wanted.begin(), wanted.end(), mod) == wanted.end())
+			wanted.push_back(mod);
+	}
+
+	mModSyncMissing = (numMissing > 0) ? (" - you don't have: " + missing) : "";
+	if (!otherVersions.empty())
+		RMX_LOG_INFO("CoopNet: Mods with a different version than the host's: " << otherVersions);
+
+	if (wanted == modManager.getActiveMods())
+	{
+		mModSyncText = (numMissing > 0) ? ("Mods: as the host's" + mModSyncMissing) : "";
+		mModSyncPending = false;
+		return;
+	}
+	mModSyncList = wanted;
+	mModSyncPending = true;
+	mModSyncText = "Your mods differ from the host's: go back to the main menu to switch" + mModSyncMissing;
+	RMX_LOG_INFO("CoopNet: " << mModSyncText);
+}
+
 void CoopNet::loadConfig()
 {
 	// Look for "coop.json" next to the game first, then in the app data folder (where settings.json is)
@@ -585,8 +820,18 @@ namespace
 	uint8 Net_getNumPlayers()									{ return CoopNet::instance().getNumPlayers(); }
 	uint8 Net_getMaxPlayers()									{ return CoopNet::MAX_PLAYERS; }
 	bool Net_isPlayerConnected(uint8 id)						{ return CoopNet::instance().getPlayerInfo(id).mActive; }
-	lemon::StringRef Net_getPlayerName(uint8 id)				{ return lemon::StringRef(lemon::FlyweightString(CoopNet::instance().getPlayerInfo(id).mName)); }
-	lemon::StringRef Net_getStatusText()						{ return lemon::StringRef(lemon::FlyweightString(CoopNet::instance().getStatusText())); }
+	// Strings handed to scripts must be registered at the script runtime, as scripts only pass around their hashes
+	lemon::StringRef makeScriptString(const std::string& str)
+	{
+		lemon::Runtime* runtime = lemon::Runtime::getActiveRuntime();
+		if (nullptr == runtime)
+			return lemon::StringRef();
+		return lemon::StringRef(runtime->addString(str));
+	}
+
+	lemon::StringRef Net_getPlayerName(uint8 id)				{ return makeScriptString(CoopNet::instance().getPlayerInfo(id).mName); }
+	lemon::StringRef Net_getStatusText()						{ return makeScriptString(CoopNet::instance().getStatusText()); }
+	lemon::StringRef Net_getModSyncText()						{ return makeScriptString(CoopNet::instance().getModSyncText()); }
 	uint8 Net_getConfigMode()									{ return CoopNet::instance().getConfigMode(); }
 
 	void Net_setSignature(lemon::StringRef signature)			{ if (signature.isValid()) CoopNet::instance().setSignature(signature.getString()); }
@@ -624,6 +869,36 @@ namespace
 	}
 
 	uint8 Net_getLastSender()									{ return s_lastSender; }
+
+	void Net_setCaptureTag(uint8 index, uint64 spriteTag)		{ CoopNet::instance().setCaptureTag(index, spriteTag); }
+
+	// Writes the sprites captured in the last completed frame to "targetAddress", 0x20 bytes each, returns the count:
+	//  +0x00 u64 key, +0x08 s16 offset x, +0x0a s16 offset y, +0x0c u16 atex, +0x0e u8 flags, +0x0f u8 reserved,
+	//  +0x10 u16 render queue, +0x12 s16 matrix 11, +0x14 s16 matrix 12, +0x16 s16 matrix 21, +0x18 s16 matrix 22 (all 8.8 fixed point),
+	//  +0x1a u16 reserved, +0x1c u32 tint color (RGBA)
+	uint8 Net_getCapturedSprites(uint32 targetAddress, uint8 maxCount)
+	{
+		EmulatorInterface& emulatorInterface = getEmulatorInterface();
+		const std::vector<CoopNet::CapturedSprite>& sprites = CoopNet::instance().getCapturedSprites();
+		const uint8 count = (uint8)std::min<size_t>(sprites.size(), maxCount);
+		for (uint8 k = 0; k < count; ++k)
+		{
+			const CoopNet::CapturedSprite& sprite = sprites[k];
+			const uint32 address = targetAddress + (uint32)k * 0x20;
+			emulatorInterface.writeMemory64(address + 0x00, sprite.mKey);
+			emulatorInterface.writeMemory16(address + 0x08, (uint16)(int16)clamp(sprite.mOffset.x, -0x8000, 0x7fff));
+			emulatorInterface.writeMemory16(address + 0x0a, (uint16)(int16)clamp(sprite.mOffset.y, -0x8000, 0x7fff));
+			emulatorInterface.writeMemory16(address + 0x0c, sprite.mAtex);
+			emulatorInterface.writeMemory8 (address + 0x0e, sprite.mFlags);
+			emulatorInterface.writeMemory8 (address + 0x0f, 0);
+			emulatorInterface.writeMemory16(address + 0x10, sprite.mRenderQueue);
+			for (int i = 0; i < 4; ++i)
+				emulatorInterface.writeMemory16(address + 0x12 + i * 2, (uint16)(int16)clamp(roundToInt(sprite.mMatrix[i] * 256.0f), -0x8000, 0x7fff));
+			emulatorInterface.writeMemory16(address + 0x1a, 0);
+			emulatorInterface.writeMemory32(address + 0x1c, sprite.mTintColor);
+		}
+		return count;
+	}
 }
 
 
@@ -651,10 +926,15 @@ void CoopNet::registerScriptBindings(lemon::Module& module)
 	builder.addNativeFunction("Net.isPlayerConnected", lemon::wrap(&Net_isPlayerConnected), defaultFlags).setParameters("playerId");
 	builder.addNativeFunction("Net.getPlayerName", lemon::wrap(&Net_getPlayerName), defaultFlags).setParameters("playerId");
 	builder.addNativeFunction("Net.getStatusText", lemon::wrap(&Net_getStatusText), defaultFlags);
+	builder.addNativeFunction("Net.getModSyncText", lemon::wrap(&Net_getModSyncText), defaultFlags);
 	builder.addNativeFunction("Net.getConfigMode", lemon::wrap(&Net_getConfigMode), defaultFlags);
 
 	// Messaging
 	builder.addNativeFunction("Net.send", lemon::wrap(&Net_send), defaultFlags).setParameters("targetPlayerId", "sourceAddress", "bytes", "reliable");
 	builder.addNativeFunction("Net.receive", lemon::wrap(&Net_receive), defaultFlags).setParameters("targetAddress", "maxBytes");
 	builder.addNativeFunction("Net.getLastSender", lemon::wrap(&Net_getLastSender), defaultFlags);
+
+	// Sprite capture
+	builder.addNativeFunction("Net.setCaptureTag", lemon::wrap(&Net_setCaptureTag), defaultFlags).setParameters("index", "spriteTag");
+	builder.addNativeFunction("Net.getCapturedSprites", lemon::wrap(&Net_getCapturedSprites), defaultFlags).setParameters("targetAddress", "maxCount");
 }

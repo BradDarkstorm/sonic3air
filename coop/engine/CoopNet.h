@@ -141,6 +141,7 @@ private:
 	void loadConfig();
 	void autoStart();
 	void prepareModSync(const std::vector<std::string>& ids, const std::vector<std::string>& names, const std::vector<std::string>& versions);
+	static bool isModSyncIgnored(const Mod& mod);
 
 private:
 	UDPSocket mUDPSocket;
