@@ -17,6 +17,8 @@
  - coop_ride:     riding on other players (Fat Amy's ball mode, Knuckles, Sonic)
  - coop_lives:    out of lives: no Game Over while others play on, they can give you lives
  - coop_ice:      Ice Cap's ice blocks: everyone sees them, and anyone can break a frozen player out
+ - coop_axel:     Axel Gear (Sparkster 2) crashing some boss fights
+ - coop_projectiles: Other players' projectiles and helpers (knives, fireballs, Cheese, flickies, ...), as they drew them
 
 	Future-proofing rules followed in this mod:
 	 - Never copy-and-edit base game functions. Only use own hook functions or
@@ -33,6 +35,8 @@ include coop_enemies
 include coop_teleport
 include coop_bossdata
 include coop_bosses
+include coop_axel
+include coop_projectiles
 include coop_special
 include coop_carry
 include coop_ride

@@ -169,13 +169,20 @@ void CoopNet::onTaggedCustomSprite(uint64 key, const Vec2i& screenPosition, uint
 	if (mCapturingThisFrame.size() >= MAX_CAPTURED_SPRITES)
 		return;
 
-	bool match = false;
-	for (uint64 tag : mCaptureTags)
-		match |= (tag == spriteTag);
-	if (!match)
+	int tagIndex = -1;
+	for (size_t i = 0; i < NUM_CAPTURE_TAGS; ++i)
+	{
+		if (mCaptureTags[i] == spriteTag)
+		{
+			tagIndex = (int)i;
+			break;
+		}
+	}
+	if (tagIndex < 0)
 		return;
 
 	CapturedSprite& captured = mCapturingThisFrame.emplace_back();
+	captured.mTagIndex = (uint8)tagIndex;
 	captured.mKey = key;
 	captured.mOffset = screenPosition - taggedPosition;
 	captured.mAtex = atex;
@@ -872,25 +879,30 @@ namespace
 
 	void Net_setCaptureTag(uint8 index, uint64 spriteTag)		{ CoopNet::instance().setCaptureTag(index, spriteTag); }
 
-	// Writes the sprites captured in the last completed frame to "targetAddress", 0x20 bytes each, returns the count:
-	//  +0x00 u64 key, +0x08 s16 offset x, +0x0a s16 offset y, +0x0c u16 atex, +0x0e u8 flags, +0x0f u8 reserved,
+	// Writes the sprites captured in the last completed frame with capture tags firstIndex..lastIndex to "targetAddress",
+	// 0x20 bytes each, returns the count:
+	//  +0x00 u64 key, +0x08 s16 offset x, +0x0a s16 offset y, +0x0c u16 atex, +0x0e u8 flags, +0x0f u8 capture tag index,
 	//  +0x10 u16 render queue, +0x12 s16 matrix 11, +0x14 s16 matrix 12, +0x16 s16 matrix 21, +0x18 s16 matrix 22 (all 8.8 fixed point),
 	//  +0x1a u16 reserved, +0x1c u32 tint color (RGBA)
-	uint8 Net_getCapturedSprites(uint32 targetAddress, uint8 maxCount)
+	uint8 Net_getCapturedSpritesForTags(uint32 targetAddress, uint8 maxCount, uint8 firstIndex, uint8 lastIndex)
 	{
 		EmulatorInterface& emulatorInterface = getEmulatorInterface();
 		const std::vector<CoopNet::CapturedSprite>& sprites = CoopNet::instance().getCapturedSprites();
-		const uint8 count = (uint8)std::min<size_t>(sprites.size(), maxCount);
-		for (uint8 k = 0; k < count; ++k)
+		uint8 count = 0;
+		for (const CoopNet::CapturedSprite& sprite : sprites)
 		{
-			const CoopNet::CapturedSprite& sprite = sprites[k];
-			const uint32 address = targetAddress + (uint32)k * 0x20;
+			if (count >= maxCount)
+				break;
+			if (sprite.mTagIndex < firstIndex || sprite.mTagIndex > lastIndex)
+				continue;
+			const uint32 address = targetAddress + (uint32)count * 0x20;
+			++count;
 			emulatorInterface.writeMemory64(address + 0x00, sprite.mKey);
 			emulatorInterface.writeMemory16(address + 0x08, (uint16)(int16)clamp(sprite.mOffset.x, -0x8000, 0x7fff));
 			emulatorInterface.writeMemory16(address + 0x0a, (uint16)(int16)clamp(sprite.mOffset.y, -0x8000, 0x7fff));
 			emulatorInterface.writeMemory16(address + 0x0c, sprite.mAtex);
 			emulatorInterface.writeMemory8 (address + 0x0e, sprite.mFlags);
-			emulatorInterface.writeMemory8 (address + 0x0f, 0);
+			emulatorInterface.writeMemory8 (address + 0x0f, sprite.mTagIndex);
 			emulatorInterface.writeMemory16(address + 0x10, sprite.mRenderQueue);
 			for (int i = 0; i < 4; ++i)
 				emulatorInterface.writeMemory16(address + 0x12 + i * 2, (uint16)(int16)clamp(roundToInt(sprite.mMatrix[i] * 256.0f), -0x8000, 0x7fff));
@@ -898,6 +910,12 @@ namespace
 			emulatorInterface.writeMemory32(address + 0x1c, sprite.mTintColor);
 		}
 		return count;
+	}
+
+	// All captured sprites (any capture tag), see above
+	uint8 Net_getCapturedSprites(uint32 targetAddress, uint8 maxCount)
+	{
+		return Net_getCapturedSpritesForTags(targetAddress, maxCount, 0, 0xff);
 	}
 }
 
@@ -937,4 +955,5 @@ void CoopNet::registerScriptBindings(lemon::Module& module)
 	// Sprite capture
 	builder.addNativeFunction("Net.setCaptureTag", lemon::wrap(&Net_setCaptureTag), defaultFlags).setParameters("index", "spriteTag");
 	builder.addNativeFunction("Net.getCapturedSprites", lemon::wrap(&Net_getCapturedSprites), defaultFlags).setParameters("targetAddress", "maxCount");
+	builder.addNativeFunction("Net.getCapturedSpritesForTags", lemon::wrap(&Net_getCapturedSpritesForTags), defaultFlags).setParameters("targetAddress", "maxCount", "firstIndex", "lastIndex");
 }

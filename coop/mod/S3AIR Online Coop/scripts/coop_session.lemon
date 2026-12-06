@@ -53,6 +53,7 @@ function void Coop.sessionUpdate()
 	Coop.enemiesUpdate()
 	Coop.teleportUpdate()
 	Coop.bonusShieldUpdate()
+	Coop.axelUpdate()
 	Coop.bossesUpdate()
 	Coop.specialUpdate()
 	Coop.giantRingsUpdate()
@@ -89,6 +90,10 @@ function void Coop.processMessages()
 		{
 			Coop.onSpritesMessage(sender, size)
 		}
+		else if (msgType == MSG_PROJECTILES)
+		{
+			Coop.onProjectilesMessage(sender, size)
+		}
 		else if (msgType == MSG_PALETTE)
 		{
 			Coop.onPaletteMessage(sender, size)
@@ -124,6 +129,10 @@ function void Coop.processMessages()
 		else if (msgType == MSG_BOSS_BACKLOG)
 		{
 			Coop.onBossBacklogMessage(sender, size)
+		}
+		else if (msgType == MSG_BOSS_RESET)
+		{
+			Coop.onBossResetMessage(sender, size)
 		}
 		else if (msgType == MSG_BOSS_ARRIVED)
 		{

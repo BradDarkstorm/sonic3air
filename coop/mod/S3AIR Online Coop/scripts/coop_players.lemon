@@ -28,6 +28,7 @@ function void Coop.playersUpdate()
 		{
 			Net.setCaptureTag(0, 0)
 			Net.setCaptureTag(1, 0)
+			Coop.proj.clearTags()
 			Coop.players.captureActive = false
 		}
 		return
@@ -58,7 +59,8 @@ function void Coop.playersUpdate()
 	Net.setCaptureTag(0, 0xffffb000)
 	A0 = 0xffffb000
 	u32 tailsAddress = (char.character == CHARACTER_TAILS) ? Coop.findTailsTails() : 0
-	Net.setCaptureTag(1, tailsAddress)
+	Coop.proj.checkTails(tailsAddress)
+	Net.setCaptureTag(1, Coop.proj.tailsIsProjectile ? 0 : tailsAddress)		// (away from us, e.g. Cheese attacking: sent as a projectile instead)
 	Coop.players.captureActive = true
 
 	// What did our game draw for our character last frame?
@@ -66,7 +68,7 @@ function void Coop.playersUpdate()
 	bool paused = (global.game.paused != 0)
 	if (!paused)
 	{
-		Coop.players.captureCount = Net.getCapturedSprites(COOP_MEM_SEND2 + 4, MAX_SPRITES)
+		Coop.players.captureCount = Net.getCapturedSpritesForTags(COOP_MEM_SEND2 + 4, MAX_SPRITES, 0, 1)
 		if (Coop.players.captureCount == 0)
 			Coop.players.emptyCaptures = min(Coop.players.emptyCaptures + 1, 1000)
 		else
@@ -85,6 +87,10 @@ function void Coop.playersUpdate()
 	{
 		Coop.sendPalette()
 	}
+
+	// Own projectiles (see "coop_projectiles")
+	Coop.proj.update((Coop.players.sendCounter & 1) == 0, paused)
+	Coop.proj.ageReceived()
 
 	Coop.updateRemotePalettes()
 	Coop.drawRemotePlayers()
@@ -414,6 +420,14 @@ function void Coop.drawRemotePlayers()
 		{
 			px = s32(Coop.ride.spotX) - s32(camera.foreground.x.u16)
 			py = s32(Coop.ride.spotY) - s32(camera.foreground.y.u16)
+		}
+
+		// Their projectiles (these can be on screen when they aren't)
+		{
+			u8 projSlot = (u8[block + 5] != 0) ? Coop.getPaletteSlot(id) : 0xff
+			u16 projSenderBase = 0x40 + u16(u8[block + 6]) * 0x20
+			u16 projSlotBase = (projSlot != 0xff) ? Coop.getPaletteSlotBase(projSlot) : 0
+			Coop.drawRemoteProjectiles(id, px, py, projSenderBase, projSlotBase, projSlot)
 		}
 
 		bool onScreen = (px > -48 && px < screenWidth + 48 && py > -48 && py < screenHeight + 48)

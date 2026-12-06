@@ -59,8 +59,8 @@ public:
 	};
 
 	// Sprite capture: records the custom sprites drawn with certain sprite tags (e.g. the player character's object address)
-	static const constexpr size_t NUM_CAPTURE_TAGS = 4;
-	static const constexpr size_t MAX_CAPTURED_SPRITES = 16;
+	static const constexpr size_t NUM_CAPTURE_TAGS = 16;
+	static const constexpr size_t MAX_CAPTURED_SPRITES = 64;
 	struct CapturedSprite
 	{
 		uint64 mKey = 0;
@@ -70,6 +70,7 @@ public:
 		uint16 mRenderQueue = 0;
 		uint32 mTintColor = 0xffffffff;	// RGBA
 		float  mMatrix[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+		uint8  mTagIndex = 0;		// Which of the capture tags it was drawn with
 	};
 
 public:

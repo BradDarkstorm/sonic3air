@@ -3,7 +3,7 @@
 //-------------------------------------------------------//
 
 // Players must run exactly the same signature to join each other; bump on any protocol change
-constant string COOP_SIGNATURE = "s3air.online-coop/0.15.0"
+constant string COOP_SIGNATURE = "s3air.online-coop/0.17.0"
 
 // Mod settings (set by the game from mod.json "Settings")
 global u8 Coop.setting.showNames = 1
@@ -13,6 +13,8 @@ global u8 Coop.setting.bossPull = 1		// Host's choice counts: move everyone to t
 global u8 Coop.setting.bossWait = 0		// Host's choice counts: hold the game at the boss until everyone is there
 global u8 Coop.setting.bossExtraHits = 0	// Host's choice counts: extra boss hits per additional player (0..8)
 global u8 Coop.setting.catchUpDelay = 3	// Host's choice counts: how long others get to reach the next act themselves before being moved (see COOP_CATCH_UP_SECONDS)
+global u8 Coop.setting.axelChance = 1		// Host's choice counts: Axel Gear showing up at bosses (0 = never, 1 = 50%, 2 = 75%, 3 = always), see "coop_axel"
+global u8 Coop.setting.projectiles = 0		// Just for you: other players' projectiles 0 = shown, 1 = see-through, 2 = hidden
 global u8 Coop.setting.teleportMode = 0	// 0 = their spot (their last starpost when in a boss fight / locked camera), 1 = always their last starpost
 
 
@@ -37,11 +39,13 @@ constant u8 MSG_ENEMIES		= 0x10		// Reliable: badniks that got destroyed (one or
 constant u8 MSG_ENEMIES_REQUEST	= 0x11		// Reliable, to host: "send me the destroyed badniks of this act" (when arriving in an act)
 constant u8 MSG_MONITOR		= 0x12		// Reliable, to all: a monitor got opened by someone who's being ridden (their riders get it too)
 constant u8 MSG_RIDE_ACTION	= 0x13		// Reliable, rider to the one ridden: B pressed (boost / swap to carrying / power ball)
+constant u8 MSG_PROJECTILES	= 0x15		// Unreliable, to all: own projectiles and helpers as drawn (see coop_projectiles)
 constant u8 MSG_RINGS		= 0x14		// Reliable, to all: rings collected by someone who's being ridden (their riders get them too)
 constant u8 MSG_BOSS_HIT		= 0x20		// Reliable, to all: someone hit a boss (identified by its key, see coop_bosses)
 constant u8 MSG_BOSS_QUERY		= 0x21		// Reliable, to host: "how many hits does this boss have already?"
 constant u8 MSG_BOSS_BACKLOG	= 0x22		// Reliable, host to one player: answer to MSG_BOSS_QUERY
 constant u8 MSG_BOSS_ARRIVED	= 0x23		// Reliable, to all: someone reached a boss (with position, for pulling everyone there)
+constant u8 MSG_BOSS_RESET		= 0x26		// Reliable, to host: the bosses of this act start over (someone restarted there, nobody else is fighting)
 constant u8 MSG_TP_REQUEST		= 0x40		// Reliable, to the player we want to teleport to: "send me your level state"
 constant u8 MSG_TP_STATE		= 0x41		// Reliable, answer: position, camera, water, their last starpost, and whether they're somewhere risky
 constant u8 MSG_SPECIAL_ENTER	= 0x30		// Reliable, to all: someone jumped into a giant ring (with the stage they came from)

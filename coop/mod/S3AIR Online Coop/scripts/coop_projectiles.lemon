@@ -1,0 +1,332 @@
+/*
+	Other players' projectiles and helpers, shown on your screen (visual only: they don't hit anything here)
+
+	What's sent is what the sender's game really drew for them (like the players themselves, see "coop_players"), with
+	their position relative to the sender's character. So anything works, however it moves.
+
+	Which objects count (more can be added to "Coop.isOwnProjectile"):
+	 - Sakuya's knives, Flandre's fireballs, Nack's cork, Reimu's gohei
+	 - Super / Hyper Tails' flickies (the game's own, drawn from the ROM), and what character mods turn them into
+	   (Flandre's three little Flandres, Cream's Chao)
+	 - Tails' tails object when it's away from its character: Cheese (Cream) flying off to attack
+
+	Mod setting "Other Players' Projectiles": Show / See-through / Hide (just for you, not the host's choice).
+
+	Capture tags 2..15 of the engine are used here (0 and 1 are the own character and Tails' tails, see "coop_players").
+*/
+
+constant u8  PROJ_FIRST_TAG		= 2
+constant u8  PROJ_MAX_OBJECTS	= 12
+constant u8  PROJ_MAX_SPRITES	= 16
+constant u32 COOP_MEM_PROJ		= 0x8f5000		// 0x400 bytes per remote player: +0x00 u16 frames since the last update, +0x04 the latest message
+constant u32 COOP_PROJ_SIZE		= 0x400
+constant u32 COOP_MEM_PROJ_SEND	= 0x8f8000		// 0x400 bytes, outgoing message
+constant u32 COOP_MEM_PROJ_CAPTURE	= 0x8f8400	// 0x20 bytes per captured sprite
+
+// Message layout:
+//  +0x00 u8 MSG_PROJECTILES, +0x01 u8 number of objects, +0x02 u8 number of sprites, +0x03 u8 reserved
+//  +0x04 objects, 8 bytes each: s16 x, s16 y (relative to the sender's character), u8 kind (0: sprites as captured,
+//        1: Super Flicky from the ROM), u8 first sprite (kind 0) / animation sprite (kind 1), u8 sprite count / render flags, u8 reserved
+//  then the sprites, 0x20 bytes each, as written by "Net.getCapturedSpritesForTags"
+
+global u32 Coop.proj.tagged0		// Objects tagged for capture last frame (tag index - PROJ_FIRST_TAG), and where they were
+global u32 Coop.proj.tagged1
+global u32 Coop.proj.tagged2
+global u32 Coop.proj.tagged3
+global u32 Coop.proj.tagged4
+global u32 Coop.proj.tagged5
+global u32 Coop.proj.tagged6
+global u32 Coop.proj.tagged7
+global u32 Coop.proj.tagged8
+global u32 Coop.proj.tagged9
+global u32 Coop.proj.tagged10
+global u32 Coop.proj.tagged11
+global u16 Coop.proj.sentEmpty		// Frames since we last sent "nothing" (sent now and then, in case one got lost)
+global bool Coop.proj.tailsIsProjectile
+
+
+//-------------------------------------------------------//
+// Sending own projectiles                               //
+//-------------------------------------------------------//
+
+// Own projectile / helper object at this address?
+function bool Coop.isOwnProjectile(u32 address)
+{
+	u32 updateAddress = u32[address]
+	if (updateAddress == 0)
+		return false
+
+	// Character mods' projectile objects
+	if (updateAddress == 0x2b3a00 || updateAddress == 0x2b6a00)		// Sakuya's knives, Flandre's fireballs
+		return true
+	if (updateAddress == 0x212250)		// Nack's cork
+		return true
+	if (updateAddress == 0x0fa1f4)		// Reimu's gohei
+		return true
+
+	// Super Flickies (and what mods make of them), in their four fixed slots
+	if (address >= 0xffffcd7c && address < 0xffffcd7c + 4 * 0x4a && updateAddress >= 0x01a1f4 && updateAddress <= 0x01a462)
+		return true
+
+	// Tails' tails object away from its character: Cheese
+	if (Coop.proj.tailsIsProjectile && address == Coop.players.tailsTailsAddress)
+		return true
+	return false
+}
+
+function u32 Coop.proj.getTagged(u8 index)
+{
+	if (index == 0)
+		return Coop.proj.tagged0
+	if (index == 1)
+		return Coop.proj.tagged1
+	if (index == 2)
+		return Coop.proj.tagged2
+	if (index == 3)
+		return Coop.proj.tagged3
+	if (index == 4)
+		return Coop.proj.tagged4
+	if (index == 5)
+		return Coop.proj.tagged5
+	if (index == 6)
+		return Coop.proj.tagged6
+	if (index == 7)
+		return Coop.proj.tagged7
+	if (index == 8)
+		return Coop.proj.tagged8
+	if (index == 9)
+		return Coop.proj.tagged9
+	if (index == 10)
+		return Coop.proj.tagged10
+	return Coop.proj.tagged11
+}
+
+function void Coop.proj.setTagged(u8 index, u32 address)
+{
+	if (index == 0)
+		Coop.proj.tagged0 = address
+	else if (index == 1)
+		Coop.proj.tagged1 = address
+	else if (index == 2)
+		Coop.proj.tagged2 = address
+	else if (index == 3)
+		Coop.proj.tagged3 = address
+	else if (index == 4)
+		Coop.proj.tagged4 = address
+	else if (index == 5)
+		Coop.proj.tagged5 = address
+	else if (index == 6)
+		Coop.proj.tagged6 = address
+	else if (index == 7)
+		Coop.proj.tagged7 = address
+	else if (index == 8)
+		Coop.proj.tagged8 = address
+	else if (index == 9)
+		Coop.proj.tagged9 = address
+	else if (index == 10)
+		Coop.proj.tagged10 = address
+	else Coop.proj.tagged11 = address
+}
+
+// Is the Tails' tails object far enough from its character to be something else (Cheese flying off)?
+function void Coop.proj.checkTails(u32 tailsAddress)
+{
+	Coop.proj.tailsIsProjectile = false
+	if (tailsAddress == 0)
+		return
+	s16 dx = s16(u16[tailsAddress + 0x10]) - s16(u16[0xffffb000 + 0x10])
+	s16 dy = s16(u16[tailsAddress + 0x14]) - s16(u16[0xffffb000 + 0x14])
+	Coop.proj.tailsIsProjectile = (abs(dx) > 24 || abs(dy) > 24)
+}
+
+function void Coop.proj.clearTags()
+{
+	for (u8 i = 0; i < PROJ_MAX_OBJECTS; ++i)
+	{
+		Net.setCaptureTag(PROJ_FIRST_TAG + i, 0)
+		Coop.proj.setTagged(i, 0)
+	}
+}
+
+// Every frame while in a level (after the own character's capture, see "coop_players"); sends every 2nd frame
+function void Coop.proj.update(bool sendNow, bool paused)
+{
+	if (paused)
+		return
+
+	// What got drawn last frame for the objects tagged then
+	u8 numSprites = Net.getCapturedSpritesForTags(COOP_MEM_PROJ_CAPTURE, PROJ_MAX_SPRITES, PROJ_FIRST_TAG, PROJ_FIRST_TAG + PROJ_MAX_OBJECTS - 1)
+
+	if (sendNow)
+	{
+		u32 msg = COOP_MEM_PROJ_SEND
+		u32 objects = msg + 4
+		u8 numObjects = 0
+		u8 spritesOut = 0
+		s16 ownX = s16(u16[0xffffb000 + 0x10])
+		s16 ownY = s16(u16[0xffffb000 + 0x14])
+		u32 spritesBase = msg + 4 + u32(PROJ_MAX_OBJECTS) * 8
+
+		for (u8 i = 0; i < PROJ_MAX_OBJECTS; ++i)
+		{
+			u32 address = Coop.proj.getTagged(i)
+			if (address == 0 || !Coop.isOwnProjectile(address))
+				continue
+
+			u32 entry = objects + u32(numObjects) * 8
+			u16[entry + 0] = u16(s16(u16[address + 0x10]) - ownX)
+			u16[entry + 2] = u16(s16(u16[address + 0x14]) - ownY)
+			u8[entry + 7] = 0
+
+			// Its sprites
+			u8 first = spritesOut
+			for (u8 k = 0; k < numSprites; ++k)
+			{
+				u32 sprite = COOP_MEM_PROJ_CAPTURE + u32(k) * 0x20
+				if (u8[sprite + 0x0f] != PROJ_FIRST_TAG + i || spritesOut >= PROJ_MAX_SPRITES)
+					continue
+				copyMemory(spritesBase + u32(spritesOut) * 0x20, sprite, 0x20)
+				++spritesOut
+			}
+
+			if (spritesOut > first)
+			{
+				u8[entry + 4] = 0
+				u8[entry + 5] = first
+				u8[entry + 6] = spritesOut - first
+				++numObjects
+			}
+			else if (address >= 0xffffcd7c && address < 0xffffcd7c + 4 * 0x4a && u32[address + 0x0c] == 0x01a464 && (u8[address + 0x04] & render_flag.VISIBLE))
+			{
+				// The game's own Super Flicky: drawn from the ROM (nothing to capture), the receiver builds the same sprite
+				u8[entry + 4] = 1
+				u8[entry + 5] = u8[address + 0x22]		// Animation sprite
+				u8[entry + 6] = u8[address + 0x04] & 0x03		// Flip flags
+				++numObjects
+			}
+		}
+
+		// Sprites follow the object list (moved down to right after the used entries)
+		u32 spritesTarget = objects + u32(numObjects) * 8
+		if (spritesOut > 0)
+			copyMemory(spritesTarget, spritesBase, u32(spritesOut) * 0x20)
+
+		u8[msg + 0] = MSG_PROJECTILES
+		u8[msg + 1] = numObjects
+		u8[msg + 2] = spritesOut
+		u8[msg + 3] = 0
+		if (numObjects > 0)
+		{
+			Net.send(NET_TARGET_ALL, msg, 4 + u16(numObjects) * 8 + u16(spritesOut) * 0x20, false)
+			Coop.proj.sentEmpty = 0
+		}
+		else if (Coop.proj.sentEmpty == 0 || Coop.proj.sentEmpty >= 30)
+		{
+			// Nothing (any more): said once right away, then every second or so (it's unreliable)
+			Net.send(NET_TARGET_ALL, msg, 4, false)
+			Coop.proj.sentEmpty = 1
+		}
+		else
+		{
+			Coop.proj.sentEmpty += 2
+		}
+	}
+
+	// Tag the current ones for the next capture
+	u8 count = 0
+	for (u32 address = 0xffffb04a; address < 0xffffcfcb && count < PROJ_MAX_OBJECTS; address += 0x4a)
+	{
+		if (!Coop.isOwnProjectile(address))
+			continue
+		Net.setCaptureTag(PROJ_FIRST_TAG + count, address)
+		Coop.proj.setTagged(count, address)
+		++count
+	}
+	for (u8 i = count; i < PROJ_MAX_OBJECTS; ++i)
+	{
+		Net.setCaptureTag(PROJ_FIRST_TAG + i, 0)
+		Coop.proj.setTagged(i, 0)
+	}
+}
+
+
+//-------------------------------------------------------//
+// Receiving and drawing others' projectiles             //
+//-------------------------------------------------------//
+
+function void Coop.onProjectilesMessage(u8 sender, u16 size)
+{
+	if (sender >= COOP_MAX_PLAYERS || size < 4 || size > COOP_PROJ_SIZE - 4)
+		return
+	u32 block = COOP_MEM_PROJ + u32(sender) * COOP_PROJ_SIZE
+	copyMemory(block + 4, COOP_MEM_RECV, size)
+	u16[block] = 0
+}
+
+// Every frame: forget what wasn't updated for a while (the sender left, or the messages got lost)
+function void Coop.proj.ageReceived()
+{
+	for (u8 id = 0; id < COOP_MAX_PLAYERS; ++id)
+	{
+		u32 block = COOP_MEM_PROJ + u32(id) * COOP_PROJ_SIZE
+		if (u16[block] < 1000)
+			++u16[block]
+		if (u16[block] > 15)
+			u8[block + 4 + 1] = 0
+	}
+}
+
+// Draws player "id"'s projectiles, with their character at screen position (px, py)
+function void Coop.drawRemoteProjectiles(u8 id, s32 px, s32 py, u16 senderPaletteBase, u16 slotPaletteBase, u8 slot)
+{
+	if (Coop.setting.projectiles == 2)
+		return
+	u32 block = COOP_MEM_PROJ + u32(id) * COOP_PROJ_SIZE
+	u32 msg = block + 4
+	u8 numObjects = u8[msg + 1]
+	if (numObjects == 0 || u8[msg + 0] != MSG_PROJECTILES)
+		return
+	u32 sprites = msg + 4 + u32(numObjects) * 8
+	u8 alpha = (Coop.setting.projectiles == 1) ? 0x80 : 0xff
+	s32 screenWidth = getScreenWidth()
+	s32 screenHeight = getScreenHeight()
+
+	for (u8 i = 0; i < numObjects; ++i)
+	{
+		u32 entry = msg + 4 + u32(i) * 8
+		s32 ox = px + s32(s16[entry + 0])
+		s32 oy = py + s32(s16[entry + 2])
+		if (ox < -64 || ox > screenWidth + 64 || oy < -64 || oy > screenHeight + 64)
+			continue
+
+		if (u8[entry + 4] == 1)
+		{
+			// Super Flicky from the ROM (palette: the sender's character colors, like the flickies use)
+			u64 key = Renderer.setupKosinskiCompressedSprite(0x14c7d4, 0x01a464, u8[entry + 5], 0)
+			u16 atex = (slot != 0xff) ? slotPaletteBase : 0
+			u8 flags = SPRITE_FLAG_PRIO | (u8[entry + 6] & 0x03)
+			Renderer.drawCustomSprite(key, s16(ox), s16(oy), atex, flags, 0xa000, 0, 0xffffff00 | u32(alpha), 0x10000)
+			continue
+		}
+
+		u8 first = u8[entry + 5]
+		u8 count = u8[entry + 6]
+		for (u8 k = 0; k < count; ++k)
+		{
+			u32 sprite = sprites + u32(first + k) * 0x20
+			u64 key = u64[sprite]
+			if (!Renderer.hasCustomSprite(key))
+				continue
+			u16 atex = u16[sprite + 0x0c]
+			if (slot != 0xff && atex >= senderPaletteBase && atex < senderPaletteBase + 0x20)
+				atex = slotPaletteBase + (atex - senderPaletteBase)
+			u32 tint = u32[sprite + 0x1c]
+			tint = (tint & 0xffffff00) | ((tint & 0xff) * u32(alpha) / 0xff)
+			s32 m11 = s32(s16[sprite + 0x12]) * 0x100
+			s32 m12 = s32(s16[sprite + 0x14]) * 0x100
+			s32 m21 = s32(s16[sprite + 0x16]) * 0x100
+			s32 m22 = s32(s16[sprite + 0x18]) * 0x100
+			Renderer.drawSpriteTransformed(key, s16(ox + s32(s16[sprite + 0x08])), s16(oy + s32(s16[sprite + 0x0a])), atex, u8[sprite + 0x0e], u16[sprite + 0x10], tint, m11, m12, m21, m22)
+		}
+	}
+}
